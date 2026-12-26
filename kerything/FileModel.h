@@ -34,8 +34,26 @@ public:
         quint64 fileBytes = 0;
     };
 
+    struct SelectionRowCounts {
+        qsizetype selectedCount = 0;
+        qsizetype mountedCount = 0;
+    };
+
     /** @brief Totals indexed metadata for selected rows, excluding folder sizes and contents. */
     [[nodiscard]] SelectionSummary selectionSummary(const QItemSelection& selection) const;
+
+    /** @brief Counts total and mounted rows in a selection without materializing QModelIndexList. */
+    [[nodiscard]] SelectionRowCounts selectionRowCounts(const QItemSelection& selection) const;
+
+    /** @brief Resolves a set of previously captured handles to current rows in O(K + N). */
+    struct MatchedSelectionRows {
+        std::vector<int> matchedRows;
+        int currentRow = -1;
+    };
+    [[nodiscard]] MatchedSelectionRows matchRecordHandles(
+        const std::vector<IndexController::RecordHandle>& selectedHandles,
+        const std::optional<IndexController::RecordHandle>& currentHandle
+    ) const;
 
     /**
      * @brief Configures the search highlight terms and their display options for the model.
@@ -129,6 +147,16 @@ public:
      * @brief Returns true if the row currently resolves to a mounted local path.
      */
     [[nodiscard]] bool isMountedRow(int row) const;
+
+    struct RowFileFlags {
+        bool isDir = false;
+        bool isSymlink = false;
+    };
+
+    /**
+     * @brief Returns indexed directory and symlink flags for this row.
+     */
+    [[nodiscard]] RowFileFlags rowFileFlags(int row) const;
 
     /**
      * @brief Counts how many of the given rows currently resolve to mounted local paths.

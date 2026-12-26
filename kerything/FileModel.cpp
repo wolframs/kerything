@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <iterator>
 #include <string>
+#include <unordered_set>
 #include <QBuffer>
 #include <QColor>
 #include <QDir>
@@ -1084,6 +1085,37 @@ bool FileModel::isMountedRow(const int row) const
     );
 }
 
+FileModel::RowFileFlags FileModel::rowFileFlags(const int row) const
+{
+    if (row < 0 || row >= static_cast<int>(searchResults_.size())) {
+        return {};
+    }
+
+    if (!controller_ || !controller_->indexController()) {
+        return {};
+    }
+
+    const auto handle = searchResults_[row];
+
+    return controller_->indexController()->withDeviceIndexRead(
+        handle.indexId,
+        [&](const IndexController::DeviceIndex* deviceIndex) -> RowFileFlags {
+            if (!deviceIndex ||
+                !deviceIndex->isReady ||
+                static_cast<uint8_t>(deviceIndex->generation) != handle.generation ||
+                handle.recordIdx >= deviceIndex->fileRecords.size()) {
+                return {};
+            }
+
+            const uint8_t flags = deviceIndex->fileRecords[handle.recordIdx].flags;
+            return {
+                .isDir = (flags & FileRecord_IsDir) != 0,
+                .isSymlink = (flags & FileRecord_IsSymlink) != 0
+            };
+        }
+    );
+}
+
 FileModel::SelectionSummary FileModel::selectionSummary(const QItemSelection& selection) const
 {
     SelectionSummary summary;
@@ -1132,6 +1164,126 @@ FileModel::SelectionSummary FileModel::selectionSummary(const QItemSelection& se
         }
     }
     return summary;
+}
+
+FileModel::SelectionRowCounts FileModel::selectionRowCounts(const QItemSelection& selection) const
+{
+    SelectionRowCounts counts;
+    if (!controller_ || !controller_->indexController()) {
+        return counts;
+    }
+
+    for (const QItemSelectionRange& range : selection) {
+        if (range.model() != this || !range.isValid() || range.left() != 0) {
+            continue;
+        }
+
+        int row = std::max(0, range.top());
+        const int lastRow = std::min(rowCount() - 1, range.bottom());
+        if (row > lastRow) {
+            continue;
+        }
+
+        counts.selectedCount += (lastRow - row + 1);
+
+        while (row <= lastRow) {
+            const auto indexId = searchResults_[row].indexId;
+            int end = row + 1;
+            while (end <= lastRow && searchResults_[end].indexId == indexId) {
+                ++end;
+            }
+
+            controller_->indexController()->withDeviceIndexRead(
+                indexId,
+                [&](const IndexController::DeviceIndex* deviceIndex) {
+                    if (!deviceIndex || !deviceIndex->isReady) {
+                        return;
+                    }
+                    const auto expectedGen = static_cast<uint8_t>(deviceIndex->generation);
+                    const std::size_t recCount = deviceIndex->fileRecords.size();
+                    const auto mountPointCount = static_cast<uint8_t>(deviceIndex->mountPoints.size());
+                    for (int current = row; current < end; ++current) {
+                        const auto& handle = searchResults_[current];
+                        if (handle.mountPointIdx != NoMountPoint &&
+                            handle.mountPointIdx < mountPointCount &&
+                            handle.generation == expectedGen &&
+                            handle.recordIdx < recCount) {
+                            ++counts.mountedCount;
+                        }
+                    }
+                }
+            );
+            row = end;
+        }
+    }
+    return counts;
+}
+
+FileModel::MatchedSelectionRows FileModel::matchRecordHandles(
+    const std::vector<IndexController::RecordHandle>& selectedHandles,
+    const std::optional<IndexController::RecordHandle>& currentHandle
+) const {
+    MatchedSelectionRows out;
+    if (selectedHandles.empty() && !currentHandle) {
+        return out;
+    }
+
+    auto packHandle = [](const IndexController::RecordHandle& h) noexcept -> uint64_t {
+        return (static_cast<uint64_t>(h.recordIdx) << 32) |
+               (static_cast<uint64_t>(h.indexId) << 16) |
+               (static_cast<uint64_t>(h.generation) << 8) |
+               static_cast<uint64_t>(h.mountPointIdx);
+    };
+
+    const bool hasCurrent = currentHandle.has_value();
+    const uint64_t packedCurrent = hasCurrent ? packHandle(*currentHandle) : 0;
+
+    if (selectedHandles.size() <= 4) {
+        uint64_t packedSelected[4]{};
+        const std::size_t k = selectedHandles.size();
+        for (std::size_t i = 0; i < k; ++i) {
+            packedSelected[i] = packHandle(selectedHandles[i]);
+        }
+        out.matchedRows.reserve(k);
+
+        const std::size_t n = searchResults_.size();
+        for (std::size_t r = 0; r < n; ++r) {
+            const uint64_t p = packHandle(searchResults_[r]);
+            if (hasCurrent && out.currentRow < 0 && p == packedCurrent) {
+                out.currentRow = static_cast<int>(r);
+            }
+            for (std::size_t i = 0; i < k; ++i) {
+                if (p == packedSelected[i]) {
+                    out.matchedRows.push_back(static_cast<int>(r));
+                    break;
+                }
+            }
+            if (out.matchedRows.size() == k && (!hasCurrent || out.currentRow >= 0)) {
+                break;
+            }
+        }
+        return out;
+    }
+
+    std::unordered_set<uint64_t> wanted;
+    wanted.reserve(selectedHandles.size() * 2);
+    for (const auto& h : selectedHandles) {
+        wanted.insert(packHandle(h));
+    }
+
+    out.matchedRows.reserve(std::min(wanted.size(), searchResults_.size()));
+    const std::size_t n = searchResults_.size();
+    for (std::size_t r = 0; r < n; ++r) {
+        const uint64_t p = packHandle(searchResults_[r]);
+        if (hasCurrent && out.currentRow < 0 && p == packedCurrent) {
+            out.currentRow = static_cast<int>(r);
+        }
+        if (wanted.contains(p)) {
+            out.matchedRows.push_back(static_cast<int>(r));
+        }
+    }
+
+    return out;
 }
 
 qsizetype FileModel::mountedRowCount(const QModelIndexList& rows) const

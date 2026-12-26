@@ -42,6 +42,7 @@
 #include <QWindow>
 
 #ifdef KERYTHING_WITH_KF6
+#include <sys/stat.h>
 #include <QMimeDatabase>
 #include <QMimeType>
 
@@ -698,9 +699,12 @@ MainWindow::MainWindow(
 
     // --- Action State Management ---
     auto updateActionStates = [this]() {
-        const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
-        const qsizetype count = selectedRows.count();
-        const qsizetype mountedCount = model_ ? model_->mountedRowCount(selectedRows) : 0;
+        const FileModel::SelectionRowCounts rowCounts =
+            (model_ && tableView_->selectionModel())
+                ? model_->selectionRowCounts(tableView_->selectionModel()->selection())
+                : FileModel::SelectionRowCounts{};
+        const qsizetype count = rowCounts.selectedCount;
+        const qsizetype mountedCount = rowCounts.mountedCount;
         const bool hasMountedSelection = mountedCount > 0;
 
         // Open: enabled if at least one selected item is currently mounted.
@@ -2762,18 +2766,39 @@ void MainWindow::updatePreview()
         return;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
-    if (selectedRows.isEmpty()) {
+    const QItemSelection selection = tableView_->selectionModel()->selection();
+    int singleSelectedRow = -1;
+    qsizetype selectedRowCount = 0;
+
+    for (const QItemSelectionRange& range : selection) {
+        if (range.model() != model_ || !range.isValid() || range.left() != 0) {
+            continue;
+        }
+        const int top = std::max(0, range.top());
+        const int bottom = std::min(model_->rowCount() - 1, range.bottom());
+        if (top > bottom) {
+            continue;
+        }
+        selectedRowCount += (bottom - top + 1);
+        if (singleSelectedRow < 0) {
+            singleSelectedRow = top;
+        }
+        if (selectedRowCount > 1) {
+            break;
+        }
+    }
+
+    if (selectedRowCount == 0) {
         previewPane_->clearPreview(QStringLiteral("No item selected"));
         return;
     }
 
-    if (selectedRows.size() > 1) {
+    if (selectedRowCount > 1) {
         previewPane_->clearPreview(QStringLiteral("Multiple items selected"));
         return;
     }
 
-    const int row = selectedRows.first().row();
+    const int row = singleSelectedRow;
     if (!model_->isMountedRow(row)) {
         previewPane_->showUnmounted();
         return;
@@ -3202,16 +3227,34 @@ std::vector<IndexController::RecordHandle> MainWindow::captureSelectedRecordHand
         return handles;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
-    handles.reserve(static_cast<std::size_t>(selectedRows.size()));
-
-    for (const QModelIndex& index : selectedRows) {
-        if (!index.isValid()) {
+    const QItemSelection selection = tableView_->selectionModel()->selection();
+    qsizetype totalRows = 0;
+    for (const QItemSelectionRange& range : selection) {
+        if (range.model() != model_ || !range.isValid() || range.left() != 0) {
             continue;
         }
+        const int top = std::max(0, range.top());
+        const int bottom = std::min(model_->rowCount() - 1, range.bottom());
+        if (top <= bottom) {
+            totalRows += (bottom - top + 1);
+        }
+    }
 
-        if (std::optional<IndexController::RecordHandle> handle = model_->recordHandleForRow(index.row())) {
-            handles.push_back(*handle);
+    if (totalRows == 0) {
+        return handles;
+    }
+
+    handles.reserve(static_cast<std::size_t>(totalRows));
+    for (const QItemSelectionRange& range : selection) {
+        if (range.model() != model_ || !range.isValid() || range.left() != 0) {
+            continue;
+        }
+        const int top = std::max(0, range.top());
+        const int bottom = std::min(model_->rowCount() - 1, range.bottom());
+        for (int row = top; row <= bottom; ++row) {
+            if (std::optional<IndexController::RecordHandle> handle = model_->recordHandleForRow(row)) {
+                handles.push_back(*handle);
+            }
         }
     }
 
@@ -3257,23 +3300,33 @@ void MainWindow::restoreSelectedRecordHandles(
         return;
     }
 
+    const FileModel::MatchedSelectionRows matched =
+        model_->matchRecordHandles(selectedHandles, currentHandle);
+
+    if (matched.matchedRows.empty()) {
+        tableView_->setCurrentIndex(QModelIndex());
+        return;
+    }
+
+    const int lastColumn = model_->columnCount() - 1;
     QItemSelection selection;
 
-    for (const IndexController::RecordHandle& handle : selectedHandles) {
-        const int row = model_->rowForRecordHandle(handle);
-
-        if (row < 0) {
-            continue;
+    // Coalesce consecutive matched rows into single QItemSelectionRange entries.
+    std::size_t i = 0;
+    while (i < matched.matchedRows.size()) {
+        const int rangeStart = matched.matchedRows[i];
+        int rangeEnd = rangeStart;
+        while (i + 1 < matched.matchedRows.size() &&
+               matched.matchedRows[i + 1] == rangeEnd + 1) {
+            ++i;
+            rangeEnd = matched.matchedRows[i];
         }
-
-        const QModelIndex left = model_->index(row, 0);
-        const QModelIndex right = model_->index(row, model_->columnCount() - 1);
-
-        if (!left.isValid() || !right.isValid()) {
-            continue;
+        const QModelIndex topLeft = model_->index(rangeStart, 0);
+        const QModelIndex bottomRight = model_->index(rangeEnd, lastColumn);
+        if (topLeft.isValid() && bottomRight.isValid()) {
+            selection.select(topLeft, bottomRight);
         }
-
-        selection.select(left, right);
+        ++i;
     }
 
     if (selection.isEmpty()) {
@@ -3281,20 +3334,16 @@ void MainWindow::restoreSelectedRecordHandles(
         return;
     }
 
+    // select() emits selectionChanged, which already invokes updatePreview().
     selectionModel->select(selection, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 
-    if (currentHandle) {
-        const int currentRow = model_->rowForRecordHandle(*currentHandle);
-
-        if (currentRow >= 0) {
-            const QModelIndex restoredCurrentIndex = model_->index(currentRow, 0);
-
-            if (restoredCurrentIndex.isValid()) {
-                selectionModel->setCurrentIndex(
-                    restoredCurrentIndex,
-                    QItemSelectionModel::NoUpdate
-                );
-            }
+    if (matched.currentRow >= 0) {
+        const QModelIndex restoredCurrentIndex = model_->index(matched.currentRow, 0);
+        if (restoredCurrentIndex.isValid()) {
+            selectionModel->setCurrentIndex(
+                restoredCurrentIndex,
+                QItemSelectionModel::NoUpdate
+            );
         }
     }
 
@@ -3305,8 +3354,6 @@ void MainWindow::restoreSelectedRecordHandles(
     if (tableView_->horizontalScrollBar()) {
         tableView_->horizontalScrollBar()->setValue(horizontalScrollValue);
     }
-
-    updatePreview();
 }
 
 #ifdef KERYTHING_ENABLE_MEMORY_STATS
@@ -3745,26 +3792,67 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
         );
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
-    const qsizetype mountedCount = model_ ? model_->mountedRowCount(selectedRows) : 0;
+    const QItemSelection selection = tableView_->selectionModel()->selection();
+    const FileModel::SelectionRowCounts rowCounts =
+        model_ ? model_->selectionRowCounts(selection) : FileModel::SelectionRowCounts{};
+    const qsizetype selectedCount = rowCounts.selectedCount;
+    const qsizetype mountedCount = rowCounts.mountedCount;
 
 #ifdef KERYTHING_WITH_KF6
+    // Cap per-file KDE service menu probing on huge selections and derive MIME
+    // types from indexed flags + extension, falling back to content probing only
+    // for small selections of regular files with unknown extensions.
+    static constexpr qsizetype MaxKdeContextMenuItems = 256;
+    static constexpr qsizetype MaxContentProbeContextMenuItems = 16;
     KFileItemList kdeItems;
 
-    if (model_) {
-        for (const QModelIndex& index : selectedRows) {
-            if (!index.isValid()) {
+    if (model_ && mountedCount > 0 && mountedCount <= MaxKdeContextMenuItems) {
+        static const QMimeDatabase mimeDb;
+        kdeItems.reserve(static_cast<int>(mountedCount));
+
+        for (const QItemSelectionRange& range : selection) {
+            if (range.model() != model_ || !range.isValid() || range.left() != 0) {
                 continue;
             }
 
-            const std::optional<QUrl> url = model_->localUrlForRow(index.row());
-            if (!url) {
-                continue;
-            }
+            const int top = std::max(0, range.top());
+            const int bottom = std::min(model_->rowCount() - 1, range.bottom());
 
-            KFileItem item(*url);
-            item.determineMimeType();
-            kdeItems.append(item);
+            for (int row = top; row <= bottom; ++row) {
+                const std::optional<QUrl> url = model_->localUrlForRow(row);
+                if (!url) {
+                    continue;
+                }
+
+                const FileModel::RowFileFlags flags = model_->rowFileFlags(row);
+                if (flags.isSymlink) {
+                    const QString localPath = url->toLocalFile();
+                    const QFileInfo fileInfo(localPath);
+                    if (fileInfo.isDir()) {
+                        kdeItems.append(KFileItem(*url, QStringLiteral("inode/directory"), S_IFDIR));
+                    } else if (mountedCount <= MaxContentProbeContextMenuItems && fileInfo.isFile()) {
+                        KFileItem item(*url);
+                        item.determineMimeType();
+                        kdeItems.append(item);
+                    } else {
+                        const QString mimeName =
+                            mimeDb.mimeTypeForFile(localPath, QMimeDatabase::MatchExtension).name();
+                        kdeItems.append(KFileItem(*url, mimeName, S_IFREG));
+                    }
+                } else if (flags.isDir) {
+                    kdeItems.append(KFileItem(*url, QStringLiteral("inode/directory"), S_IFDIR));
+                } else {
+                    const QString localPath = url->toLocalFile();
+                    QMimeType mime = mimeDb.mimeTypeForFile(localPath, QMimeDatabase::MatchExtension);
+                    if (mime.isDefault() && mountedCount <= MaxContentProbeContextMenuItems) {
+                        const QFileInfo fileInfo(localPath);
+                        if (fileInfo.isFile()) {
+                            mime = mimeDb.mimeTypeForFile(localPath, QMimeDatabase::MatchDefault);
+                        }
+                    }
+                    kdeItems.append(KFileItem(*url, mime.name(), S_IFREG));
+                }
+            }
         }
     }
 
@@ -3793,7 +3881,7 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
     }
 #endif
 
-    if (!selectedRows.isEmpty() && mountedCount == 0) {
+    if (selectedCount > 0 && mountedCount == 0) {
         menu.addSeparator();
 
         auto* unavailableAction = menu.addAction(
@@ -3820,7 +3908,7 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
             {},
             QStringList{QStringLiteral("setfoldericonitemaction")}
         );
-    } else if (!selectedRows.isEmpty() && mountedCount == 0) {
+    } else if (selectedCount > 0 && mountedCount == 0) {
         menu.addSeparator();
 
         auto* kdeUnavailableAction = menu.addAction(
@@ -3828,6 +3916,15 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
             QStringLiteral("KDE file actions unavailable for unmounted results")
         );
         kdeUnavailableAction->setEnabled(false);
+    } else if (mountedCount > MaxKdeContextMenuItems) {
+        menu.addSeparator();
+
+        auto* kdeLimitAction = menu.addAction(
+            QIcon::fromTheme(QStringLiteral("dialog-information")),
+            QStringLiteral("KDE file actions unavailable (more than %1 items selected)")
+                .arg(MaxKdeContextMenuItems)
+        );
+        kdeLimitAction->setEnabled(false);
     }
 #endif
 
@@ -4151,12 +4248,14 @@ void MainWindow::copyParentPaths()
         const std::optional<QUrl> url = model_->localUrlForRow(index.row());
 
         if (url) {
-            const QFileInfo fileInfo(url->toLocalFile());
-            parentPaths.append(QDir::cleanPath(
-                fileInfo.isDir()
-                    ? fileInfo.absoluteFilePath()
-                    : fileInfo.absolutePath()
-            ));
+            const QString localPath = url->toLocalFile();
+            const FileModel::RowFileFlags flags = model_->rowFileFlags(index.row());
+            if (flags.isDir || (flags.isSymlink && QFileInfo(localPath).isDir())) {
+                parentPaths.append(QDir::cleanPath(localPath));
+            } else {
+                const QFileInfo fileInfo(localPath);
+                parentPaths.append(QDir::cleanPath(fileInfo.absolutePath()));
+            }
             continue;
         }
 
