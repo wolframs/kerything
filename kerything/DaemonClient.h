@@ -93,6 +93,7 @@ private:
     bool enqueueFramedMessage(QByteArray frame);
     bool flushOutgoingQueue();
     void drainRemainingBeforeDisconnect();
+    void releaseScanScratchBuffers();
     void resetConnectionState();
     void setConnectedState(bool connected);
     void setReadyState(bool ready);
@@ -124,6 +125,8 @@ private:
 
     quint32 nextRequestId_ = 1;
     QQueue<PendingWrite> outgoingQueue_;
+    std::vector<FileRecord> fileRecordChunkScratch_;
+    std::vector<FileRecordNamespace> fileRecordNamespaceChunkScratch_;
 };
 
 #endif //KERYTHING_DAEMONCLIENT_H

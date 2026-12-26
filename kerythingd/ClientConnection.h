@@ -26,6 +26,7 @@ public:
     explicit ClientConnection(QLocalSocket* socket, QObject* parent = nullptr);
     ~ClientConnection() override;
 
+    bool sendRawFrame(const QByteArray& frame);
     void sendReady();
     void sendScanStarted(
         quint32 requestId,
@@ -37,26 +38,13 @@ public:
         const QString& primaryMountPoint
     );
     void sendScanProgress(quint32 requestId, const Protocol::ScanProgress& progress);
-    bool sendScanFileRecordChunk(quint32 requestId, const std::vector<FileRecord>& fileRecordChunk);
-    bool sendScanFileRecordNamespaceChunk(quint32 requestId, const std::vector<FileRecordNamespace>& namespaceChunk);
-    bool sendScanStringPoolChunk(quint32 requestId, const std::vector<char>& stringPoolChunk);
     void sendScanCompleted(quint32 requestId, const QString& deviceId, const QString& devNode, const QString& fsType);
     void sendScanCancelled(quint32 requestId, const QString& deviceId);
     void sendKnownDevices(quint32 requestId, const std::vector<BlockDevice>& devices);
-    void sendLiveUpdateBatch(
-        const QString& deviceId,
-        const QString& mountPoint,
-        const std::vector<LiveUpdateEvent>& events
-    );
     void sendLiveUpdateStatusChanged(
         const QString& deviceId,
         LiveUpdateStatus status,
         const QString& reason
-    );
-    void sendLiveUpdateOperationBatch(
-        const QString& deviceId,
-        const QString& mountPoint,
-        const std::vector<LiveUpdateOperation>& operations
     );
     void sendError(quint32 requestId, const QString& errorText);
 
@@ -68,8 +56,10 @@ Q_SIGNALS:
 
 private Q_SLOTS:
     void onReadyRead();
+    void onBytesWritten(qint64 bytes);
     void onSocketError(QLocalSocket::LocalSocketError error);
     void onDisconnected();
+    void onScanChunkFrameReady(quint32 requestId, const QByteArray& frame);
 
 private:
     void handleFrame(const Protocol::MessageHeader& header, const QByteArray& payload);
@@ -80,11 +70,12 @@ private:
 
     bool sendFrame(Protocol::MessageType type, quint32 requestId, const QByteArray& payload);
     void handleWriteFailure(const QString& reason);
-    void cancelAllJobs();
+    void cancelAllJobs(bool closeBackpressure);
 
     QPointer<QLocalSocket> socket_;
     SocketFramer framer_;
 
+    std::shared_ptr<ScanBackpressure> backpressure_;
     QThread scanThread_;
     ScannerWorker* scannerWorker_ = nullptr;
 

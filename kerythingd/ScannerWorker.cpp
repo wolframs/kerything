@@ -10,9 +10,56 @@
 #include <malloc.h>
 #endif
 
-ScannerWorker::ScannerWorker(QObject* parent)
-    : QObject(parent)
+ScannerWorker::ScannerWorker(
+    std::shared_ptr<ScanBackpressure> backpressure,
+    QObject* parent
+)
+    : QObject(parent),
+      backpressure_(backpressure ? std::move(backpressure) : std::make_shared<ScanBackpressure>())
 {
+}
+
+bool ScannerWorker::emitChunkFrame(
+    const std::shared_ptr<ScanJob>& jobRef,
+    QByteArray frame,
+    QString& scanErrorText,
+    bool& hadError
+) {
+    if (!jobRef) {
+        return false;
+    }
+
+    if (frame.isEmpty()) {
+        if (!hadError) {
+            scanErrorText = QStringLiteral("scan chunk exceeded maximum protocol frame size");
+            hadError = true;
+        }
+        return false;
+    }
+
+    {
+        std::unique_lock lock(backpressure_->mutex);
+        backpressure_->cv.wait(lock, [&]() {
+            if (backpressure_->closed.load(std::memory_order_acquire) ||
+                jobRef->cancelled.load(std::memory_order_acquire)) {
+                return true;
+            }
+            const qint64 inFlight = backpressure_->queuedSignalBytes + backpressure_->socketBufferedBytes;
+            return inFlight == 0 || inFlight < ScanBackpressure::HighWaterBytes;
+        });
+
+        if (backpressure_->closed.load(std::memory_order_acquire) ||
+            jobRef->cancelled.load(std::memory_order_acquire)) {
+            return false;
+        }
+
+        backpressure_->queuedSignalBytes += frame.size();
+    }
+
+    Q_EMIT scanChunkFrameReady(jobRef->requestId, frame);
+
+    return !jobRef->cancelled.load(std::memory_order_acquire) &&
+           !backpressure_->closed.load(std::memory_order_acquire);
 }
 
 void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
@@ -21,7 +68,8 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
         return;
     }
 
-    if (job->cancelled.load(std::memory_order_acquire)) {
+    if (job->cancelled.load(std::memory_order_acquire) ||
+        backpressure_->closed.load(std::memory_order_acquire)) {
         Q_EMIT scanCancelled(job->requestId, job->deviceId);
         return;
     }
@@ -61,32 +109,44 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
         jobRef->fsType,
         jobRef->primaryMountPoint,
         jobRef->mountPoints,
-        [this, requestId, jobRef](const std::vector<FileRecord>& fileRecordChunk) -> bool {
-            if (jobRef->cancelled.load(std::memory_order_acquire)) {
+        [this, requestId, jobRef, &scanErrorText, &hadError](const std::vector<FileRecord>& fileRecordChunk) -> bool {
+            if (jobRef->cancelled.load(std::memory_order_acquire) ||
+                backpressure_->closed.load(std::memory_order_acquire)) {
                 return false;
             }
 
-            Q_EMIT scanFileRecordChunkReady(requestId, fileRecordChunk);
-
-            return !jobRef->cancelled.load(std::memory_order_acquire);
+            return emitChunkFrame(
+                jobRef,
+                Protocol::packScanFileRecordChunkFrame(requestId, fileRecordChunk),
+                scanErrorText,
+                hadError
+            );
         },
-        [this, requestId, jobRef](const std::vector<FileRecordNamespace>& namespaceChunk) -> bool {
-            if (jobRef->cancelled.load(std::memory_order_acquire)) {
+        [this, requestId, jobRef, &scanErrorText, &hadError](const std::vector<FileRecordNamespace>& namespaceChunk) -> bool {
+            if (jobRef->cancelled.load(std::memory_order_acquire) ||
+                backpressure_->closed.load(std::memory_order_acquire)) {
                 return false;
             }
 
-            Q_EMIT scanFileRecordNamespaceChunkReady(requestId, namespaceChunk);
-
-            return !jobRef->cancelled.load(std::memory_order_acquire);
+            return emitChunkFrame(
+                jobRef,
+                Protocol::packScanFileRecordNamespaceChunkFrame(requestId, namespaceChunk),
+                scanErrorText,
+                hadError
+            );
         },
-        [this, requestId, jobRef](const std::vector<char>& stringPoolChunk) -> bool {
-            if (jobRef->cancelled.load(std::memory_order_acquire)) {
+        [this, requestId, jobRef, &scanErrorText, &hadError](const std::vector<char>& stringPoolChunk) -> bool {
+            if (jobRef->cancelled.load(std::memory_order_acquire) ||
+                backpressure_->closed.load(std::memory_order_acquire)) {
                 return false;
             }
 
-            Q_EMIT scanStringPoolChunkReady(requestId, stringPoolChunk);
-
-            return !jobRef->cancelled.load(std::memory_order_acquire);
+            return emitChunkFrame(
+                jobRef,
+                Protocol::packScanStringPoolChunkFrame(requestId, stringPoolChunk),
+                scanErrorText,
+                hadError
+            );
         },
         [&scanErrorText, &hadError](const QString& errorText) {
             if (!hadError) {
@@ -94,8 +154,9 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
                 hadError = true;
             }
         },
-        [jobRef]() -> bool {
-            return jobRef->cancelled.load(std::memory_order_acquire);
+        [this, jobRef]() -> bool {
+            return jobRef->cancelled.load(std::memory_order_acquire) ||
+                   backpressure_->closed.load(std::memory_order_acquire);
         },
         [&progressReporter](const Protocol::ScanProgress& progress) {
             // Forward raw progress into the throttler.
@@ -106,7 +167,8 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
 
     // Error callbacks are diagnostics, not terminal events: decide the outcome
     // only after the scanner returns, so cancellation cannot add a second one.
-    if (jobRef->cancelled.load(std::memory_order_acquire)) {
+    if (jobRef->cancelled.load(std::memory_order_acquire) ||
+        backpressure_->closed.load(std::memory_order_acquire)) {
         Q_EMIT scanCancelled(requestId, jobRef->deviceId);
     } else if (ok && !hadError) {
         Q_EMIT scanCompleted(requestId, jobRef->deviceId, jobRef->devNode, jobRef->fsType);

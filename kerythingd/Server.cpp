@@ -490,10 +490,23 @@ void Server::refreshKnownDevices()
 
 void Server::broadcastKnownDevices(const std::vector<BlockDevice>& devices)
 {
+    if (clients_.empty()) {
+        return;
+    }
+
+    const QByteArray frame = Protocol::packMessage(
+        Protocol::MessageType::KnownDevices,
+        0,
+        Protocol::makeKnownDevicesPayload(devices)
+    );
+    if (frame.isEmpty()) {
+        return;
+    }
+
     const auto clientsSnapshot = clients_;
     for (ClientConnection* client : clientsSnapshot) {
         if (client) {
-            client->sendKnownDevices(0, devices);
+            client->sendRawFrame(frame);
         }
     }
 }
@@ -503,14 +516,23 @@ void Server::broadcastLiveUpdateBatch(
     const QString& mountPoint,
     const std::vector<LiveUpdateEvent>& events)
 {
-    if (events.empty()) {
+    if (events.empty() || clients_.empty()) {
+        return;
+    }
+
+    const QByteArray frame = Protocol::packMessage(
+        Protocol::MessageType::LiveUpdateBatch,
+        0,
+        Protocol::makeLiveUpdateBatchPayload(deviceId, mountPoint, events)
+    );
+    if (frame.isEmpty()) {
         return;
     }
 
     const auto clientsSnapshot = clients_;
     for (ClientConnection* client : clientsSnapshot) {
         if (client) {
-            client->sendLiveUpdateBatch(deviceId, mountPoint, events);
+            client->sendRawFrame(frame);
         }
     }
 }
@@ -520,14 +542,23 @@ void Server::broadcastLiveUpdateStatusChanged(
     LiveUpdateStatus status,
     const QString& reason)
 {
-    if (deviceId.isEmpty()) {
+    if (deviceId.isEmpty() || clients_.empty()) {
+        return;
+    }
+
+    const QByteArray frame = Protocol::packMessage(
+        Protocol::MessageType::LiveUpdateStatusChanged,
+        0,
+        Protocol::makeLiveUpdateStatusChangedPayload(deviceId, status, reason)
+    );
+    if (frame.isEmpty()) {
         return;
     }
 
     const auto clientsSnapshot = clients_;
     for (ClientConnection* client : clientsSnapshot) {
         if (client) {
-            client->sendLiveUpdateStatusChanged(deviceId, status, reason);
+            client->sendRawFrame(frame);
         }
     }
 }
@@ -537,14 +568,23 @@ void Server::broadcastLiveUpdateOperationBatch(
     const QString& mountPoint,
     const std::vector<LiveUpdateOperation>& operations)
 {
-    if (operations.empty()) {
+    if (operations.empty() || clients_.empty()) {
+        return;
+    }
+
+    const QByteArray frame = Protocol::packMessage(
+        Protocol::MessageType::LiveUpdateOperationBatch,
+        0,
+        Protocol::makeLiveUpdateOperationBatchPayload(deviceId, mountPoint, operations)
+    );
+    if (frame.isEmpty()) {
         return;
     }
 
     const auto clientsSnapshot = clients_;
     for (ClientConnection* client : clientsSnapshot) {
         if (client) {
-            client->sendLiveUpdateOperationBatch(deviceId, mountPoint, operations);
+            client->sendRawFrame(frame);
         }
     }
 }

@@ -8,26 +8,28 @@
 #include "BlockDeviceHelper.h"
 #include "BlockDevice.h"
 
+#include <algorithm>
 #include <iostream>
 #include <QDataStream>
 #include <QMetaObject>
 
 ClientConnection::ClientConnection(QLocalSocket* socket, QObject* parent)
     : QObject(parent),
-      socket_(socket)
+      socket_(socket),
+      backpressure_(std::make_shared<ScanBackpressure>())
 {
     Q_ASSERT(socket_);
     // Reparent the accepted socket so it is destroyed with this connection
     // rather than leaking on QLocalServer / Server across client disconnects.
     socket_->setParent(this);
 
-    qRegisterMetaType<std::vector<FileRecord>>("std::vector<FileRecord>");
-    qRegisterMetaType<std::vector<FileRecordNamespace>>("std::vector<FileRecordNamespace>");
-    qRegisterMetaType<std::vector<char>>("std::vector<char>");
     qRegisterMetaType<Protocol::ScanProgress>("Protocol::ScanProgress");
 
     connect(socket_, &QLocalSocket::readyRead,
             this, &ClientConnection::onReadyRead);
+
+    connect(socket_, &QLocalSocket::bytesWritten,
+            this, &ClientConnection::onBytesWritten);
 
     connect(socket_, &QLocalSocket::errorOccurred,
             this, &ClientConnection::onSocketError);
@@ -35,7 +37,7 @@ ClientConnection::ClientConnection(QLocalSocket* socket, QObject* parent)
     connect(socket_, &QLocalSocket::disconnected,
             this, &ClientConnection::onDisconnected);
 
-    scannerWorker_ = new ScannerWorker();
+    scannerWorker_ = new ScannerWorker(backpressure_);
     scannerWorker_->moveToThread(&scanThread_);
 
     connect(&scanThread_, &QThread::finished,
@@ -83,44 +85,8 @@ ClientConnection::ClientConnection(QLocalSocket* socket, QObject* parent)
                 sendScanProgress(requestId, progress);
             });
 
-    connect(scannerWorker_, &ScannerWorker::scanFileRecordChunkReady,
-            this, [this](quint32 requestId, const std::vector<FileRecord>& fileRecordChunk) {
-                const auto it = activeJobs_.find(requestId);
-                if (shuttingDown_ ||
-                    it == activeJobs_.end() ||
-                    !it.value() ||
-                    it.value()->cancelled.load(std::memory_order_acquire)) {
-                    return;
-                }
-
-                sendScanFileRecordChunk(requestId, fileRecordChunk);
-            });
-
-    connect(scannerWorker_, &ScannerWorker::scanFileRecordNamespaceChunkReady,
-            this, [this](quint32 requestId, const std::vector<FileRecordNamespace>& namespaceChunk) {
-                const auto it = activeJobs_.find(requestId);
-                if (shuttingDown_ ||
-                    it == activeJobs_.end() ||
-                    !it.value() ||
-                    it.value()->cancelled.load(std::memory_order_acquire)) {
-                    return;
-                }
-
-                sendScanFileRecordNamespaceChunk(requestId, namespaceChunk);
-            });
-
-    connect(scannerWorker_, &ScannerWorker::scanStringPoolChunkReady,
-            this, [this](quint32 requestId, const std::vector<char>& stringPoolChunk) {
-                const auto it = activeJobs_.find(requestId);
-                if (shuttingDown_ ||
-                    it == activeJobs_.end() ||
-                    !it.value() ||
-                    it.value()->cancelled.load(std::memory_order_acquire)) {
-                    return;
-                }
-
-                sendScanStringPoolChunk(requestId, stringPoolChunk);
-            });
+    connect(scannerWorker_, &ScannerWorker::scanChunkFrameReady,
+            this, &ClientConnection::onScanChunkFrameReady);
 
     connect(scannerWorker_, &ScannerWorker::scanCompleted,
             this, [this](quint32 requestId, const QString& deviceId, const QString& devNode, const QString& fsType) {
@@ -171,7 +137,7 @@ ClientConnection::ClientConnection(QLocalSocket* socket, QObject* parent)
 ClientConnection::~ClientConnection()
 {
     shuttingDown_ = true;
-    cancelAllJobs();
+    cancelAllJobs(true);
 
     scanThread_.quit();
     scanThread_.wait();
@@ -208,6 +174,30 @@ void ClientConnection::onReadyRead()
     }
 }
 
+void ClientConnection::onBytesWritten(qint64 bytes)
+{
+    Q_UNUSED(bytes);
+
+    if (shuttingDown_ || !socket_) {
+        return;
+    }
+
+    const qint64 pending = socket_->bytesToWrite();
+    bool shouldNotify = false;
+    {
+        std::lock_guard lock(backpressure_->mutex);
+        backpressure_->socketBufferedBytes = pending;
+        shouldNotify =
+            backpressure_->closed.load(std::memory_order_relaxed) ||
+            (backpressure_->queuedSignalBytes + backpressure_->socketBufferedBytes) <=
+                ScanBackpressure::LowWaterBytes;
+    }
+
+    if (shouldNotify) {
+        backpressure_->cv.notify_all();
+    }
+}
+
 void ClientConnection::onSocketError(QLocalSocket::LocalSocketError error)
 {
     if (shuttingDown_) {
@@ -230,7 +220,7 @@ void ClientConnection::onDisconnected()
     }
 
     shuttingDown_ = true;
-    cancelAllJobs();
+    cancelAllJobs(true);
 
     if (socket_) {
         socket_->disconnect(this);
@@ -239,6 +229,35 @@ void ClientConnection::onDisconnected()
 
     Q_EMIT disconnected(this);
     deleteLater();
+}
+
+void ClientConnection::onScanChunkFrameReady(quint32 requestId, const QByteArray& frame)
+{
+    const auto it = activeJobs_.find(requestId);
+    const bool jobActive =
+        (it != activeJobs_.end() &&
+         it.value() &&
+         !it.value()->cancelled.load(std::memory_order_acquire));
+
+    if (!shuttingDown_ && socket_ && jobActive) {
+        sendRawFrame(frame);
+    }
+
+    bool shouldNotify = false;
+    const qint64 pending = (!shuttingDown_ && socket_) ? socket_->bytesToWrite() : 0;
+    {
+        std::lock_guard lock(backpressure_->mutex);
+        backpressure_->queuedSignalBytes =
+            std::max<qint64>(0, backpressure_->queuedSignalBytes - frame.size());
+        backpressure_->socketBufferedBytes = pending;
+        shouldNotify =
+            backpressure_->closed.load(std::memory_order_relaxed) ||
+            (backpressure_->queuedSignalBytes + backpressure_->socketBufferedBytes) <=
+                ScanBackpressure::LowWaterBytes;
+    }
+    if (shouldNotify) {
+        backpressure_->cv.notify_all();
+    }
 }
 
 void ClientConnection::handleFrame(const Protocol::MessageHeader& header, const QByteArray& payload)
@@ -325,7 +344,11 @@ void ClientConnection::handleCancelRequest(quint32 requestId)
         return;
     }
 
-    it.value()->cancelled.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(backpressure_->mutex);
+        it.value()->cancelled.store(true, std::memory_order_release);
+    }
+    backpressure_->cv.notify_all();
 }
 
 void ClientConnection::handleListKnownDevices(quint32 requestId)
@@ -413,76 +436,6 @@ void ClientConnection::sendScanProgress(quint32 requestId,
     );
 }
 
-bool ClientConnection::sendScanFileRecordNamespaceChunk(
-    quint32 requestId,
-    const std::vector<FileRecordNamespace>& namespaceChunk)
-{
-    if (shuttingDown_ || !socket_) {
-        return false;
-    }
-
-    QByteArray payload;
-    QDataStream out(&payload, QIODevice::WriteOnly);
-    out.setByteOrder(QDataStream::BigEndian);
-    out.setVersion(QDataStream::Qt_6_0);
-
-    out << static_cast<quint32>(namespaceChunk.size());
-
-    for (const FileRecordNamespace& namespaceEntry : namespaceChunk) {
-        out << namespaceEntry.fsNamespace
-            << namespaceEntry.parentFsNamespace;
-    }
-
-    return sendFrame(
-        Protocol::MessageType::ScanIndexResultFileRecordNamespaceChunk,
-        requestId,
-        payload
-    );
-}
-
-bool ClientConnection::sendScanFileRecordChunk(quint32 requestId, const std::vector<FileRecord>& fileRecordChunk)
-{
-    if (shuttingDown_ || !socket_) {
-        return false;
-    }
-
-    QByteArray payload;
-    QDataStream out(&payload, QIODevice::WriteOnly);
-    out.setByteOrder(QDataStream::BigEndian);
-    out.setVersion(QDataStream::Qt_6_0);
-
-    out << static_cast<quint32>(fileRecordChunk.size());
-
-    for (const auto& rec : fileRecordChunk) {
-        out << rec.fsIndex
-            << rec.parentFsIndex
-            << rec.parentRecordIdx
-            << rec.size
-            << rec.modificationTime
-            << rec.nameOffset
-            << rec.nameLen
-            << rec.flags;
-    }
-
-    return sendFrame(Protocol::MessageType::ScanIndexResultFileRecordChunk, requestId, payload);
-}
-
-bool ClientConnection::sendScanStringPoolChunk(quint32 requestId, const std::vector<char>& stringPoolChunk)
-{
-    if (shuttingDown_ || !socket_) {
-        return false;
-    }
-
-    QByteArray payload;
-    QDataStream out(&payload, QIODevice::WriteOnly);
-    out.setByteOrder(QDataStream::BigEndian);
-    out.setVersion(QDataStream::Qt_6_0);
-
-    out.writeRawData(stringPoolChunk.data(), stringPoolChunk.size());
-
-    return sendFrame(Protocol::MessageType::ScanIndexResultStringPoolChunk, requestId, payload);
-}
-
 void ClientConnection::sendScanCompleted(
     quint32 requestId,
     const QString& deviceId,
@@ -524,18 +477,6 @@ void ClientConnection::sendKnownDevices(
     );
 }
 
-void ClientConnection::sendLiveUpdateBatch(
-    const QString& deviceId,
-    const QString& mountPoint,
-    const std::vector<LiveUpdateEvent>& events)
-{
-    sendFrame(
-        Protocol::MessageType::LiveUpdateBatch,
-        0,
-        Protocol::makeLiveUpdateBatchPayload(deviceId, mountPoint, events)
-    );
-}
-
 void ClientConnection::sendLiveUpdateStatusChanged(
     const QString& deviceId,
     LiveUpdateStatus status,
@@ -545,18 +486,6 @@ void ClientConnection::sendLiveUpdateStatusChanged(
         Protocol::MessageType::LiveUpdateStatusChanged,
         0,
         Protocol::makeLiveUpdateStatusChangedPayload(deviceId, status, reason)
-    );
-}
-
-void ClientConnection::sendLiveUpdateOperationBatch(
-    const QString& deviceId,
-    const QString& mountPoint,
-    const std::vector<LiveUpdateOperation>& operations)
-{
-    sendFrame(
-        Protocol::MessageType::LiveUpdateOperationBatch,
-        0,
-        Protocol::makeLiveUpdateOperationBatchPayload(deviceId, mountPoint, operations)
     );
 }
 
@@ -572,9 +501,9 @@ void ClientConnection::sendError(quint32 requestId, const QString& errorText)
     sendFrame(Protocol::MessageType::Error, requestId, payload);
 }
 
-bool ClientConnection::sendFrame(const Protocol::MessageType type, const quint32 requestId, const QByteArray& payload)
+bool ClientConnection::sendRawFrame(const QByteArray& frame)
 {
-    if (shuttingDown_ || !socket_) {
+    if (shuttingDown_ || !socket_ || frame.isEmpty()) {
         return false;
     }
 
@@ -583,20 +512,24 @@ bool ClientConnection::sendFrame(const Protocol::MessageType type, const quint32
         return false;
     }
 
-    const QByteArray bytes = Protocol::packMessage(type, requestId, payload);
-    if (bytes.isEmpty()) {
-        return false;
-    }
-
-    const qint64 written = socket_->write(bytes);
-
-    if (written != bytes.size()) {
+    const qint64 written = socket_->write(frame);
+    if (written != frame.size()) {
         handleWriteFailure(socket_->errorString());
         return false;
     }
 
-    socket_->flush();
+    {
+        const qint64 pending = socket_->bytesToWrite();
+        std::lock_guard lock(backpressure_->mutex);
+        backpressure_->socketBufferedBytes = pending;
+    }
+
     return true;
+}
+
+bool ClientConnection::sendFrame(const Protocol::MessageType type, const quint32 requestId, const QByteArray& payload)
+{
+    return sendRawFrame(Protocol::packMessage(type, requestId, payload));
 }
 
 void ClientConnection::handleWriteFailure(const QString& reason)
@@ -610,7 +543,7 @@ void ClientConnection::handleWriteFailure(const QString& reason)
               << "); disconnecting client\n";
 
     shuttingDown_ = true;
-    cancelAllJobs();
+    cancelAllJobs(true);
 
     if (socket_) {
         socket_->disconnect(this);
@@ -625,13 +558,20 @@ void ClientConnection::handleWriteFailure(const QString& reason)
     }, Qt::QueuedConnection);
 }
 
-void ClientConnection::cancelAllJobs()
+void ClientConnection::cancelAllJobs(bool closeBackpressure)
 {
-    for (auto& job : activeJobs_) {
-        if (job) {
-            job->cancelled.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(backpressure_->mutex);
+        if (closeBackpressure) {
+            backpressure_->closed.store(true, std::memory_order_release);
+        }
+        for (auto& job : activeJobs_) {
+            if (job) {
+                job->cancelled.store(true, std::memory_order_release);
+            }
         }
     }
 
     activeJobs_.clear();
+    backpressure_->cv.notify_all();
 }

@@ -361,6 +361,12 @@ bool DaemonClient::flushOutgoingQueue()
     return true;
 }
 
+void DaemonClient::releaseScanScratchBuffers()
+{
+    std::vector<FileRecord>{}.swap(fileRecordChunkScratch_);
+    std::vector<FileRecordNamespace>{}.swap(fileRecordNamespaceChunkScratch_);
+}
+
 void DaemonClient::resetConnectionState()
 {
     drainTimer_.stop();
@@ -372,6 +378,7 @@ void DaemonClient::resetConnectionState()
     }
     framer_.clear();
     outgoingQueue_.clear();
+    releaseScanScratchBuffers();
 
     setReadyState(false);
     setConnectedState(false);
@@ -609,152 +616,45 @@ void DaemonClient::handleScanIndexResultFileRecordChunk(
     const Protocol::MessageHeader& header,
     const QByteArray& payload)
 {
-    static constexpr qsizetype CountFieldSize = sizeof(quint32);
-    static constexpr qsizetype EntryWireSize = Protocol::ScanFileRecordWireSize;
-
-    if (payload.size() < CountFieldSize) {
-        std::cerr << "Malformed ScanIndexResultFileRecordChunk payload header\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("malformed FileRecord chunk header")
-        );
+    QString errorReason;
+    if (!Protocol::unpackScanFileRecordChunkPayload(payload, fileRecordChunkScratch_, &errorReason)) {
+        std::cerr << "Invalid ScanIndexResultFileRecordChunk: "
+                  << errorReason.toStdString() << "\n";
+        releaseScanScratchBuffers();
+        Q_EMIT scanFailed(header.requestId, errorReason);
         return;
-    }
-
-    QDataStream in(payload);
-    in.setByteOrder(QDataStream::BigEndian);
-    in.setVersion(QDataStream::Qt_6_0);
-
-    quint32 count = 0;
-    in >> count;
-
-    if (in.status() != QDataStream::Ok) {
-        std::cerr << "Malformed ScanIndexResultFileRecordChunk payload header\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("malformed FileRecord chunk header")
-        );
-        return;
-    }
-
-    const quint64 expectedPayloadSize =
-        static_cast<quint64>(CountFieldSize) +
-        static_cast<quint64>(count) * static_cast<quint64>(EntryWireSize);
-
-    if (expectedPayloadSize != static_cast<quint64>(payload.size())) {
-        std::cerr << "Invalid ScanIndexResultFileRecordChunk payload size\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("invalid FileRecord chunk size")
-        );
-        return;
-    }
-
-    std::vector<FileRecord> chunk;
-    chunk.reserve(count);
-
-    for (quint32 i = 0; i < count; ++i) {
-        FileRecord rec{};
-        in >> rec.fsIndex
-           >> rec.parentFsIndex
-           >> rec.parentRecordIdx
-           >> rec.size
-           >> rec.modificationTime
-           >> rec.nameOffset
-           >> rec.nameLen
-           >> rec.flags;
-
-        if (in.status() != QDataStream::Ok) {
-            std::cerr << "Malformed ScanIndexResultFileRecordChunk entry\n";
-            Q_EMIT scanFailed(
-                header.requestId,
-                QStringLiteral("malformed FileRecord chunk entry")
-            );
-            return;
-        }
-
-        chunk.push_back(rec);
     }
 
 #ifdef KERYTHING_ENABLE_LOGGING
     std::cout << "Received file record chunk requestId=" << header.requestId
-              << " count=" << chunk.size() << "\n";
+              << " count=" << fileRecordChunkScratch_.size() << "\n";
 #endif
 
-    Q_EMIT scanFileRecordChunkReceived(header.requestId, chunk);
+    Q_EMIT scanFileRecordChunkReceived(header.requestId, fileRecordChunkScratch_);
 }
 
 void DaemonClient::handleScanIndexResultFileRecordNamespaceChunk(
     const Protocol::MessageHeader& header,
     const QByteArray& payload)
 {
-    static constexpr qsizetype CountFieldSize = sizeof(quint32);
-    static constexpr qsizetype EntryWireSize = Protocol::ScanFileRecordNamespaceWireSize;
-
-    if (payload.size() < CountFieldSize) {
-        std::cerr << "Malformed ScanIndexResultFileRecordNamespaceChunk payload header\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("malformed FileRecordNamespace chunk header")
-        );
+    QString errorReason;
+    if (!Protocol::unpackScanFileRecordNamespaceChunkPayload(
+            payload,
+            fileRecordNamespaceChunkScratch_,
+            &errorReason)) {
+        std::cerr << "Invalid ScanIndexResultFileRecordNamespaceChunk: "
+                  << errorReason.toStdString() << "\n";
+        releaseScanScratchBuffers();
+        Q_EMIT scanFailed(header.requestId, errorReason);
         return;
-    }
-
-    QDataStream in(payload);
-    in.setByteOrder(QDataStream::BigEndian);
-    in.setVersion(QDataStream::Qt_6_0);
-
-    quint32 count = 0;
-    in >> count;
-
-    if (in.status() != QDataStream::Ok) {
-        std::cerr << "Malformed ScanIndexResultFileRecordNamespaceChunk payload header\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("malformed FileRecordNamespace chunk header")
-        );
-        return;
-    }
-
-    const quint64 expectedPayloadSize =
-        static_cast<quint64>(CountFieldSize) +
-        static_cast<quint64>(count) * static_cast<quint64>(EntryWireSize);
-
-    if (expectedPayloadSize != static_cast<quint64>(payload.size())) {
-        std::cerr << "Invalid ScanIndexResultFileRecordNamespaceChunk payload size\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("invalid FileRecordNamespace chunk size")
-        );
-        return;
-    }
-
-    std::vector<FileRecordNamespace> chunk;
-    chunk.reserve(count);
-
-    for (quint32 i = 0; i < count; ++i) {
-        FileRecordNamespace entry{};
-        in >> entry.fsNamespace
-           >> entry.parentFsNamespace;
-
-        if (in.status() != QDataStream::Ok) {
-            std::cerr << "Malformed ScanIndexResultFileRecordNamespaceChunk entry\n";
-            Q_EMIT scanFailed(
-                header.requestId,
-                QStringLiteral("malformed FileRecordNamespace chunk entry")
-            );
-            return;
-        }
-
-        chunk.push_back(entry);
     }
 
 #ifdef KERYTHING_ENABLE_LOGGING
     std::cout << "Received file record namespace chunk requestId=" << header.requestId
-              << " count=" << chunk.size() << "\n";
+              << " count=" << fileRecordNamespaceChunkScratch_.size() << "\n";
 #endif
 
-    Q_EMIT scanFileRecordNamespaceChunkReceived(header.requestId, chunk);
+    Q_EMIT scanFileRecordNamespaceChunkReceived(header.requestId, fileRecordNamespaceChunkScratch_);
 }
 
 void DaemonClient::handleScanIndexResultStringPoolChunk(
@@ -793,6 +693,7 @@ void DaemonClient::handleScanCompleted(const Protocol::MessageHeader& header, co
               << "\n";
 #endif
 
+    releaseScanScratchBuffers();
     Q_EMIT scanCompleted(header.requestId, deviceId, devNode, fsType);
 }
 
@@ -816,6 +717,7 @@ void DaemonClient::handleScanCancelled(const Protocol::MessageHeader& header, co
               << "\n";
 #endif
 
+    releaseScanScratchBuffers();
     Q_EMIT scanCancelled(header.requestId, deviceId);
 }
 
@@ -920,5 +822,6 @@ void DaemonClient::handleErrorMessage(const Protocol::MessageHeader& header, con
     std::cerr << "Server error requestId=" << header.requestId
               << ": " << errorText.toStdString() << "\n";
 
+    releaseScanScratchBuffers();
     Q_EMIT scanFailed(header.requestId, errorText);
 }
