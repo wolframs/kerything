@@ -132,10 +132,10 @@ private:
     static QString devicePreferenceKey(const QString& deviceId, const QString& key);
 
     [[nodiscard]] QStringList deviceIds() const;
-    void setDeviceIds(const QStringList& ids);
+    void setDeviceIds(const QStringList& ids, bool syncNow = true);
 
     [[nodiscard]] IndexedDevicePreference loadDevicePreference(const QString& deviceId) const;
-    void saveDevicePreference(const IndexedDevicePreference& preference);
+    void saveDevicePreference(const IndexedDevicePreference& preference, bool syncNow = true);
 
     // Filters
     static QString searchFilterKey(const QString& filterId, const QString& key);

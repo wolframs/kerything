@@ -64,22 +64,21 @@ namespace {
         const IndexController::RecordHandle& handle,
         const std::string& filesystemPath
     ) {
-        const QString relativePath = QDir::cleanPath(QString::fromStdString(filesystemPath));
-
-        if (!hasMountedPath(deviceIndex, handle)) {
-            const QString volumeName = displayVolumeName(deviceIndex);
-
-            if (relativePath == QStringLiteral("/")) {
-                return volumeName + QStringLiteral(":/");
-            }
-
-            return volumeName + QStringLiteral(":") + relativePath;
+        if (hasMountedPath(deviceIndex, handle)) {
+            return deviceIndex.mountedPathForMountPointIndex(
+                static_cast<int>(handle.mountPointIdx),
+                filesystemPath
+            );
         }
 
-        return deviceIndex.mountedPathForMountPointIndex(
-            static_cast<int>(handle.mountPointIdx),
-            filesystemPath
-        );
+        const QString relativePath = QDir::cleanPath(QString::fromStdString(filesystemPath));
+        const QString volumeName = displayVolumeName(deviceIndex);
+
+        if (relativePath == QStringLiteral("/")) {
+            return volumeName + QStringLiteral(":/");
+        }
+
+        return volumeName + QStringLiteral(":") + relativePath;
     }
 
     bool isMountedBtrfsNamespaceRootRecord(
@@ -380,21 +379,26 @@ namespace {
     QIcon iconForFileName(const QString& fileName)
     {
         static QMimeDatabase mimeDatabase;
+        static QHash<QString, QIcon> iconNameCache;
+        static QHash<QString, QIcon> fileNameIconCache;
+
+        const auto fileIt = fileNameIconCache.constFind(fileName);
+        if (fileIt != fileNameIconCache.constEnd()) {
+            return fileIt.value();
+        }
 
         auto cachedThemeIcon = [](const QString& iconName) -> QIcon {
             if (iconName.isEmpty()) {
                 return {};
             }
 
-            static QHash<QString, QIcon> cache;
-
-            const auto it = cache.constFind(iconName);
-            if (it != cache.constEnd()) {
+            const auto it = iconNameCache.constFind(iconName);
+            if (it != iconNameCache.constEnd()) {
                 return it.value();
             }
 
             const QIcon icon = QIcon::fromTheme(iconName);
-            cache.insert(iconName, icon);
+            iconNameCache.insert(iconName, icon);
             return icon;
         };
 
@@ -403,17 +407,20 @@ namespace {
             QMimeDatabase::MatchExtension
         );
 
-        const QIcon icon = cachedThemeIcon(mimeType.iconName());
-        if (!icon.isNull()) {
-            return icon;
+        QIcon resolved = cachedThemeIcon(mimeType.iconName());
+        if (resolved.isNull()) {
+            resolved = cachedThemeIcon(mimeType.genericIconName());
+        }
+        if (resolved.isNull()) {
+            resolved = fallbackFileIcon();
         }
 
-        const QIcon genericIcon = cachedThemeIcon(mimeType.genericIconName());
-        if (!genericIcon.isNull()) {
-            return genericIcon;
+        if (fileNameIconCache.size() >= 1024) {
+            fileNameIconCache.clear();
         }
+        fileNameIconCache.insert(fileName, resolved);
 
-        return fallbackFileIcon();
+        return resolved;
     }
 
     QString formatModelBytes(quint64 bytes)
@@ -469,6 +476,12 @@ void FileModel::setSearchHighlightTerms(
     bool useRegex
 ) {
     terms.removeAll(QString());
+
+    if (!matchCase && !useRegex) {
+        for (QString& term : terms) {
+            term = term.toCaseFolded();
+        }
+    }
 
     terms.removeDuplicates();
 
@@ -565,6 +578,7 @@ void FileModel::trimSearchResultsOverCapacity()
 void FileModel::setSearchResults(std::vector<IndexController::RecordHandle> newResults)
 {
     beginResetModel();
+    mountedParentPathCache_.clear();
     searchResults_ = std::move(newResults);
     trimSearchResultsOverCapacity();
     endResetModel();
@@ -585,6 +599,7 @@ void FileModel::setSortedSearchResults(
     }
 
     beginResetModel();
+    mountedParentPathCache_.clear();
     searchResults_ = std::move(newResults);
     trimSearchResultsOverCapacity();
     endResetModel();
@@ -592,6 +607,8 @@ void FileModel::setSortedSearchResults(
 
 void FileModel::notifyRowsDataChanged(int firstRow, int lastRow)
 {
+    mountedParentPathCache_.clear();
+
     if (searchResults_.empty()) {
         return;
     }
@@ -800,11 +817,16 @@ void FileModel::sort(int column, Qt::SortOrder order) {
 }
 
 int FileModel::rowCount(const QModelIndex &parent) const {
+    if (parent.isValid()) {
+        return 0;
+    }
     return static_cast<int>(searchResults_.size());
 }
 
 int FileModel::columnCount(const QModelIndex &parent) const {
-    Q_UNUSED(parent);
+    if (parent.isValid()) {
+        return 0;
+    }
     return SearchResultColumn::Count;
 }
 
@@ -943,12 +965,8 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
                     return {};
                 }
 
-                const QString fileName = QString::fromUtf8(
-                    deviceIndex->stringPool.data() + rec.nameOffset,
-                    rec.nameLen
-                );
-
                 // Using standard KDE/Freedesktop theme names for icons
+                // Check directory and symlink flags before converting UTF-8 name to QString.
                 if ((rec.flags & FileRecord_IsDir) != 0) {
                     return (rec.flags & FileRecord_IsSymlink) != 0
                         ? directorySymlinkIcon()
@@ -962,6 +980,11 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
                     }
                 }
 
+                const QString fileName = QString::fromUtf8(
+                    deviceIndex->stringPool.data() + rec.nameOffset,
+                    rec.nameLen
+                );
+
                 return iconForFileName(fileName);
             }
 
@@ -970,10 +993,29 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
                     return QString::fromUtf8(deviceIndex->stringPool.data() + rec.nameOffset, rec.nameLen);
 
                 case SearchResultColumn::Path: { // Path: Resolved from the directory map and current mount/virtual volume
+                    const ParentPathCacheKey cacheKey{
+                        (static_cast<uint64_t>(handle.indexId) << 40) |
+                        (static_cast<uint64_t>(handle.mountPointIdx) << 32) |
+                        static_cast<uint64_t>(rec.parentRecordIdx),
+                        deviceIndex->pathMutationGeneration,
+                        handle.generation
+                    };
+
+                    const auto cacheIt = mountedParentPathCache_.constFind(cacheKey);
+                    if (cacheIt != mountedParentPathCache_.constEnd()) {
+                        return cacheIt.value();
+                    }
+
                     const auto parentPath = deviceIndex->getFullPath(rec.parentRecordIdx);
-                    return parentPath
+                    const QString resolved = parentPath
                         ? mountedPathForHandle(*deviceIndex, handle, *parentPath)
                         : QStringLiteral("Path unavailable");
+
+                    if (mountedParentPathCache_.size() >= 2048) {
+                        mountedParentPathCache_.clear();
+                    }
+                    mountedParentPathCache_.insert(cacheKey, resolved);
+                    return resolved;
                 }
 
                 case SearchResultColumn::Size: // Size: Formatted according to the user's locale
@@ -987,8 +1029,19 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
                     // Formats the raw byte count with appropriate thousands separators
                     return displayLocale().toString(static_cast<qlonglong>(rec.size));
 
-                case SearchResultColumn::DateModified: // Date: Formatted from unix seconds to local time
-                    return QString::fromStdString(GuiUtils::uint64ToFormattedTime(rec.modificationTime));
+                case SearchResultColumn::DateModified: { // Date: Formatted from unix seconds to local time
+                    const auto timeIt = formattedTimeCache_.constFind(rec.modificationTime);
+                    if (timeIt != formattedTimeCache_.constEnd()) {
+                        return timeIt.value();
+                    }
+                    const QString formatted =
+                        QString::fromStdString(GuiUtils::uint64ToFormattedTime(rec.modificationTime));
+                    if (formattedTimeCache_.size() >= 1024) {
+                        formattedTimeCache_.clear();
+                    }
+                    formattedTimeCache_.insert(rec.modificationTime, formatted);
+                    return formatted;
+                }
 
                 default:
                     return {};
@@ -1266,6 +1319,9 @@ Qt::ItemFlags FileModel::flags(const QModelIndex &index) const {
     }
 
     const auto handle = searchResults_[index.row()];
+    if (handle.mountPointIdx == NoMountPoint) {
+        return defaultFlags;
+    }
 
     const bool mounted = controller_->indexController()->withDeviceIndexRead(
         handle.indexId,
@@ -1326,6 +1382,9 @@ QMimeData *FileModel::mimeData(const QModelIndexList &indexes) const {
         }
 
         const auto handle = searchResults_[index.row()];
+        if (handle.mountPointIdx == NoMountPoint) {
+            continue;
+        }
 
         const std::optional<QUrl> url =
             controller_->indexController()->withDeviceIndexRead(

@@ -145,6 +145,7 @@ public:
          * from lastIndexedTime, which represents the most recent full scan.
          */
         qint64 lastUpdatedTime = 0;
+        uint64_t pathMutationGeneration = 0;
 
         // display metadata
         QString label;

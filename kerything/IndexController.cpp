@@ -3826,6 +3826,7 @@ bool IndexController::updateDeviceRuntimeStateByDeviceId(
             deviceIndex->mountPoints = mountPoints;
             deviceIndex->primaryMountPoint = primaryMountPoint;
             deviceIndex->mounts = mounts;
+            ++deviceIndex->pathMutationGeneration;
         }
 
 #ifdef KERYTHING_ENABLE_LOGGING
@@ -7608,6 +7609,9 @@ bool IndexController::updateRecordIdentityFromLiveUpdateOperation(
     }
 
     updateFileRecordMetadataFromLiveUpdateOperation(record, operation);
+    if ((record.flags & FileRecord_IsDir) != 0) {
+        ++deviceIndex.pathMutationGeneration;
+    }
     deviceIndex.addLiveParentRecordRef(record.parentRecordIdx, recordIdx);
     appendTrigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaFlatIndex);
     appendBigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaBigramFlatIndex);

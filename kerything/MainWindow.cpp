@@ -646,7 +646,6 @@ MainWindow::MainWindow(
     tableView_->viewport()->setMouseTracking(true);
     // connect(tableView, &QAbstractItemView::entered, this, &MainWindow::onTableHovered);
     // connect(tableView, &QAbstractItemView::viewportEntered, this, &MainWindow::onTableViewportHovered);
-    tableView_->viewport()->installEventFilter(this);
 
     // --- Drag and Drop Configuration ---
     // setDragEnabled(true) tells the view to start a drag if the user moves the
@@ -3114,7 +3113,6 @@ void MainWindow::setRegexEnabled(bool enabled)
     updateSearchOptionChips();
     updateSearchMenuTitle();
     updateSearchLineFilterHint();
-    refreshSearchHighlighting();
     updateSearch(searchLine_ ? searchLine_->text() : QString());
 }
 

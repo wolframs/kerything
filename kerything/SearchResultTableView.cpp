@@ -47,6 +47,18 @@ namespace {
             return;
         }
 
+        painter->setPen(textColor);
+
+        if (formats.isEmpty()) {
+            painter->setFont(font);
+            painter->drawText(
+                contentRect,
+                Qt::AlignLeft | Qt::AlignVCenter | Qt::TextSingleLine,
+                text
+            );
+            return;
+        }
+
         QTextLayout layout(text, font);
         layout.setFormats(formats);
 
@@ -58,7 +70,6 @@ namespace {
             return;
         }
 
-        painter->setPen(textColor);
         painter->setClipRect(contentRect);
 
         const qreal y = contentRect.top() + (contentRect.height() - line.height()) / 2.0;
@@ -377,32 +388,10 @@ namespace {
         return highlightSpansForText(text, terms, matchCase, matchWholeWord);
     }
 
-    QList<HighlightSpan> highlightSpansForElidedText(
-        const QString& originalText,
-        const QString& elidedText,
-        const QStringList& terms,
-        bool matchCase,
-        bool matchWholeWord,
-        bool useRegex,
-        const re2::RE2* regex = nullptr
+    QList<HighlightSpan> clipSpansToPrefix(
+        const QList<HighlightSpan>& originalSpans,
+        qsizetype visiblePrefixLength
     ) {
-        static constexpr QChar Ellipsis = QChar(0x2026);
-
-        if (originalText == elidedText) {
-            return highlightSpansForText(
-                elidedText,
-                terms,
-                matchCase,
-                matchWholeWord,
-                useRegex,
-                regex
-            );
-        }
-
-        if (elidedText.isEmpty()) {
-            return {};
-        }
-
         /*
          * elideHighlightedText() only right-elides, so the visible text is a prefix
          * of originalText followed by U+2026. Highlight any full-text match that
@@ -415,41 +404,28 @@ namespace {
          *
          * where "AppC" should still be highlighted.
          */
-        const qsizetype visiblePrefixLength =
-            elidedText.endsWith(Ellipsis)
-                ? elidedText.size() - 1
-                : elidedText.size();
-
-        if (visiblePrefixLength <= 0) {
+        if (visiblePrefixLength <= 0 || originalSpans.isEmpty()) {
             return {};
         }
 
-        const QList<HighlightSpan> originalSpans =
-            highlightSpansForText(
-                originalText,
-                terms,
-                matchCase,
-                matchWholeWord,
-                useRegex,
-                regex
-            );
-
         QList<HighlightSpan> clippedSpans;
+        clippedSpans.reserve(originalSpans.size());
 
         for (const HighlightSpan& span : originalSpans) {
-            const qsizetype spanStart = span.start;
-            const qsizetype spanEnd = span.start + span.length;
+            if (span.start >= visiblePrefixLength) {
+                break;
+            }
 
-            const qsizetype clippedStart = std::max<qsizetype>(spanStart, 0);
+            const qsizetype spanEnd = span.start + span.length;
             const qsizetype clippedEnd = std::min<qsizetype>(spanEnd, visiblePrefixLength);
 
-            if (clippedEnd <= clippedStart) {
+            if (clippedEnd <= span.start) {
                 continue;
             }
 
             clippedSpans.append(HighlightSpan{
-                .start = clippedStart,
-                .length = clippedEnd - clippedStart,
+                .start = span.start,
+                .length = clippedEnd - span.start,
             });
         }
 
@@ -500,61 +476,58 @@ namespace {
         return line.naturalTextWidth();
     }
 
-    QString elideHighlightedText(
+    struct ElidedHighlightResult {
+        QString text;
+        QList<HighlightSpan> spans;
+    };
+
+    ElidedHighlightResult elideHighlightedText(
         const QString& text,
-        const QStringList& terms,
-        bool matchCase,
-        bool matchWholeWord,
-        bool useRegex,
-        const re2::RE2* regex,
+        const QList<HighlightSpan>& fullSpans,
         const QFont& font,
+        const QFontMetrics& fontMetrics,
+        Qt::TextElideMode elideMode,
         int width
     ) {
         if (text.isEmpty() || width <= 0) {
-            return QString();
+            return {};
         }
 
-        const QList<HighlightSpan> fullSpans =
-            highlightSpansForText(text, terms, matchCase, matchWholeWord, useRegex, regex);
+        if (fullSpans.isEmpty()) {
+            return {elidePlainText(text, fontMetrics, elideMode, width), {}};
+        }
+
         const QList<QTextLayout::FormatRange> fullFormats =
             formatRangesForSpans(fullSpans, font, Qt::black);
 
         if (singleLineTextWidth(text, font, fullFormats) <= width) {
-            return text;
+            return {text, fullSpans};
         }
 
         static constexpr QChar Ellipsis = QChar(0x2026);
 
         int low = 0;
-        int high = text.size();
-        QString best = QString(Ellipsis);
+        int high = static_cast<int>(text.size());
+        int bestMid = 0;
+        QString bestText = QString(Ellipsis);
 
         while (low <= high) {
             const int mid = low + (high - low) / 2;
             const QString candidate = text.left(mid) + Ellipsis;
-
-            const QList<HighlightSpan> candidateSpans =
-                highlightSpansForElidedText(
-                    text,
-                    candidate,
-                    terms,
-                    matchCase,
-                    matchWholeWord,
-                    useRegex,
-                    regex
-                );
+            const QList<HighlightSpan> candidateSpans = clipSpansToPrefix(fullSpans, mid);
             const QList<QTextLayout::FormatRange> candidateFormats =
                 formatRangesForSpans(candidateSpans, font, Qt::black);
 
             if (singleLineTextWidth(candidate, font, candidateFormats) <= width) {
-                best = candidate;
+                bestMid = mid;
+                bestText = candidate;
                 low = mid + 1;
             } else {
                 high = mid - 1;
             }
         }
 
-        return best;
+        return {std::move(bestText), clipSpansToPrefix(fullSpans, bestMid)};
     }
 
     class SearchResultTextDelegate final : public QStyledItemDelegate {
@@ -570,11 +543,18 @@ namespace {
 
             applyHoverRowStyle(opt, painter, index);
 
-            const QStringList terms = index.data(FileModel::HighlightTermsRole).toStringList();
-
-            const bool matchCase = index.data(FileModel::HighlightMatchCaseRole).toBool();
-            const bool matchWholeWord = index.data(FileModel::HighlightMatchWholeWordRole).toBool();
-            const bool useRegex = index.data(FileModel::HighlightUseRegexRole).toBool();
+            QStringList terms;
+            bool matchCase = false;
+            bool matchWholeWord = false;
+            bool useRegex = false;
+            if (index.column() == SearchResultColumn::Name) {
+                terms = index.data(FileModel::HighlightTermsRole).toStringList();
+                if (!terms.isEmpty()) {
+                    matchCase = index.data(FileModel::HighlightMatchCaseRole).toBool();
+                    matchWholeWord = index.data(FileModel::HighlightMatchWholeWordRole).toBool();
+                    useRegex = index.data(FileModel::HighlightUseRegexRole).toBool();
+                }
+            }
 
             const QString plainText = opt.text;
 
@@ -718,35 +698,31 @@ namespace {
                 highlightRegex = regexHighlightCache_.regex.get();
             }
 
-            const QString elidedText = elideHighlightedText(
+            const QList<HighlightSpan> fullSpans = highlightSpansForText(
                 plainText,
                 terms,
                 matchCase,
                 matchWholeWord,
                 useRegex,
-                highlightRegex,
+                highlightRegex
+            );
+
+            const ElidedHighlightResult elided = elideHighlightedText(
+                plainText,
+                fullSpans,
                 opt.font,
+                opt.fontMetrics,
+                opt.textElideMode,
                 availableWidth
             );
 
-            QList<HighlightSpan> spans =
-                highlightSpansForElidedText(
-                    plainText,
-                    elidedText,
-                    terms,
-                    matchCase,
-                    matchWholeWord,
-                    useRegex,
-                    highlightRegex
-                );
-
             QList<QTextLayout::FormatRange> formats =
-                formatRangesForSpans(spans, opt.font, textColor);
+                formatRangesForSpans(elided.spans, opt.font, textColor);
 
             drawTextLayoutLine(
                 painter,
                 contentRect,
-                elidedText,
+                elided.text,
                 opt.font,
                 textColor,
                 formats

@@ -24,14 +24,40 @@ namespace {
         return view->property(HoveredRowProperty).toInt();
     }
 
+    void updateHoverRowRect(QAbstractItemView* view, int row)
+    {
+        if (!view || row < 0 || !view->model() || !view->viewport()) {
+            return;
+        }
+
+        const QModelIndex firstCol = view->model()->index(row, 0);
+        if (!firstCol.isValid()) {
+            return;
+        }
+
+        const QRect rowRect = view->visualRect(firstCol);
+        if (!rowRect.isValid()) {
+            return;
+        }
+
+        const QRect fullRowRect(0, rowRect.top(), view->viewport()->width(), rowRect.height());
+        view->viewport()->update(fullRowRect);
+    }
+
     void setHoveredRowForView(QAbstractItemView* view, const int row)
     {
-        if (!view || hoveredRowForView(view) == row) {
+        if (!view) {
+            return;
+        }
+
+        const int previousRow = hoveredRowForView(view);
+        if (previousRow == row) {
             return;
         }
 
         view->setProperty(HoveredRowProperty, row);
-        view->viewport()->update();
+        updateHoverRowRect(view, previousRow);
+        updateHoverRowRect(view, row);
     }
 
     class HoverRowDelegate final : public QStyledItemDelegate {

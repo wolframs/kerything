@@ -449,12 +449,13 @@ void Preferences::updateKnownDevices(const std::vector<BlockDevice>& blockDevice
             preference.scanWhenUnmounted = false;
         }
 
-        saveDevicePreference(preference);
+        saveDevicePreference(preference, false);
     }
 
     ids.removeDuplicates();
     ids.sort();
-    setDeviceIds(ids);
+    setDeviceIds(ids, false);
+    settings_.sync();
 }
 
 void Preferences::markDeviceIndexed(const QString& deviceId)
@@ -512,10 +513,12 @@ QStringList Preferences::deviceIds() const
     return settings_.value(QStringLiteral("indexedDevices/deviceIds")).toStringList();
 }
 
-void Preferences::setDeviceIds(const QStringList& ids)
+void Preferences::setDeviceIds(const QStringList& ids, bool syncNow)
 {
     settings_.setValue(QStringLiteral("indexedDevices/deviceIds"), ids);
-    settings_.sync();
+    if (syncNow) {
+        settings_.sync();
+    }
 }
 
 IndexedDevicePreference Preferences::loadDevicePreference(const QString& deviceId) const
@@ -542,7 +545,7 @@ IndexedDevicePreference Preferences::loadDevicePreference(const QString& deviceI
     return preference;
 }
 
-void Preferences::saveDevicePreference(const IndexedDevicePreference& preference)
+void Preferences::saveDevicePreference(const IndexedDevicePreference& preference, bool syncNow)
 {
     if (preference.deviceId.isEmpty()) {
         return;
@@ -564,7 +567,9 @@ void Preferences::saveDevicePreference(const IndexedDevicePreference& preference
     settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastSeenAt")), preference.lastSeenAt);
     settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastIndexedAt")), preference.lastIndexedAt);
 
-    settings_.sync();
+    if (syncNow) {
+        settings_.sync();
+    }
 }
 
 std::vector<SearchFilterPreference> Preferences::defaultSearchFilters()

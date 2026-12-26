@@ -5,6 +5,7 @@
 #define KERYTHING_FILEMODEL_H
 
 #include <QAbstractTableModel>
+#include <QHash>
 #include <QItemSelection>
 #include <vector>
 
@@ -177,9 +178,22 @@ public:
 private:
     void trimSearchResultsOverCapacity();
 
+    struct ParentPathCacheKey {
+        uint64_t key = 0;
+        uint64_t pathMutationGeneration = 0;
+        uint8_t generation = 0;
+        bool operator==(const ParentPathCacheKey&) const = default;
+    };
+
+    friend std::size_t qHash(const ParentPathCacheKey& k, std::size_t seed = 0) noexcept {
+        return qHashMulti(seed, k.key, k.pathMutationGeneration, k.generation);
+    }
+
     AppController* controller_ = nullptr;
     std::vector<IndexController::RecordHandle> searchResults_;
     IndexController::SortScratch sortScratch_;
+    mutable QHash<ParentPathCacheKey, QString> mountedParentPathCache_;
+    mutable QHash<uint64_t, QString> formattedTimeCache_;
     QStringList searchHighlightTerms_;
     bool searchHighlightTermsEnabled_ = true;
     bool searchHighlightMatchCase_ = false;

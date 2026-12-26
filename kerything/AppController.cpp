@@ -1460,7 +1460,6 @@ void AppController::showPreferencesDialog(PreferencesDialogPage initialPage)
     connect(dialog, &PreferencesDialog::searchFiltersApplied,
             this, [this]() {
                 Q_EMIT searchFiltersChanged();
-                requestRefreshAllWindows();
             });
 
     connect(dialog, &PreferencesDialog::autoRefreshResultsForLiveUpdatesApplied,
@@ -1805,7 +1804,6 @@ void AppController::addSearchFilter(const SearchFilterPreference& filter)
     }
 
     Q_EMIT searchFiltersChanged();
-    requestRefreshAllWindows();
 }
 
 bool AppController::autoRefreshResultsForLiveUpdates() const
