@@ -104,6 +104,22 @@ const QMimeDatabase& PreviewPane::mimeDatabase()
     return database;
 }
 
+namespace {
+    const QString& cachedFfmpegThumbnailerPath()
+    {
+        static const QString path =
+            QStandardPaths::findExecutable(QStringLiteral("ffmpegthumbnailer"));
+        return path;
+    }
+
+    const QString& cachedFfmpegPath()
+    {
+        static const QString path =
+            QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+        return path;
+    }
+}
+
 bool PreviewPane::isImageFile(const QFileInfo& fileInfo)
 {
     static const QSet<QString> imageExtensions = {
@@ -121,7 +137,10 @@ bool PreviewPane::isImageFile(const QFileInfo& fileInfo)
         return true;
     }
 
-    const QMimeType mime = mimeDatabase().mimeTypeForFile(fileInfo);
+    const QMimeType mime = mimeDatabase().mimeTypeForFile(
+        fileInfo.fileName(),
+        QMimeDatabase::MatchExtension
+    );
     return mime.name().startsWith(QStringLiteral("image/"));
 }
 
@@ -140,7 +159,10 @@ bool PreviewPane::isVideoFile(const QFileInfo& fileInfo)
         return true;
     }
 
-    const QMimeType mime = mimeDatabase().mimeTypeForFile(fileInfo);
+    const QMimeType mime = mimeDatabase().mimeTypeForFile(
+        fileInfo.fileName(),
+        QMimeDatabase::MatchExtension
+    );
     return mime.name().startsWith(QStringLiteral("video/"));
 }
 
@@ -159,7 +181,10 @@ bool PreviewPane::isAudioFile(const QFileInfo& fileInfo)
         return true;
     }
 
-    const QMimeType mime = mimeDatabase().mimeTypeForFile(fileInfo);
+    const QMimeType mime = mimeDatabase().mimeTypeForFile(
+        fileInfo.fileName(),
+        QMimeDatabase::MatchExtension
+    );
     return mime.name().startsWith(QStringLiteral("audio/"));
 }
 
@@ -170,6 +195,7 @@ PreviewPane::PreviewPane(QWidget* parent)
     setMinimumWidth(220);
 
     memoryCache_.setMaxCost(64 * 1024);
+    previewPool_.setMaxThreadCount(2);
 
     debounceTimer_.setSingleShot(true);
     debounceTimer_.setInterval(150);
@@ -212,9 +238,12 @@ PreviewPane::PreviewPane(QWidget* parent)
 
 PreviewPane::~PreviewPane()
 {
-    cancelCurrentJob();
+    ++previewGeneration_;
+    cancelCurrentJob(true);
     cancelImageLoad();
+    cancelDimensionsLoad();
     debounceTimer_.stop();
+    previewPool_.waitForDone();
     memoryCache_.clear();
 }
 
@@ -224,10 +253,13 @@ void PreviewPane::clearPreview(const QString& placeholder)
 
     cancelCurrentJob();
     cancelImageLoad();
+    cancelDimensionsLoad();
     debounceTimer_.stop();
     currentUrl_.clear();
+    currentCacheKey_.clear();
     currentMetadataText_.clear();
     currentIndexedMetadata_.reset();
+    hasDisplayedPreview_ = false;
 
     titleLabel_->setText(QStringLiteral("<span style='word-break: break-all;'>Preview</span>"));
     titleLabel_->setToolTip(QString());
@@ -242,10 +274,13 @@ void PreviewPane::showUnmounted()
 
     cancelCurrentJob();
     cancelImageLoad();
+    cancelDimensionsLoad();
     debounceTimer_.stop();
     currentUrl_.clear();
+    currentCacheKey_.clear();
     currentMetadataText_.clear();
     currentIndexedMetadata_.reset();
+    hasDisplayedPreview_ = false;
 
     titleLabel_->setText(QStringLiteral("<span style='word-break: break-all;'>Preview (Unmounted)</span>"));
     titleLabel_->setToolTip(QString());
@@ -261,7 +296,16 @@ void PreviewPane::previewUrl(
     const std::optional<PreviewMetadata>& indexedMetadata
 )
 {
-    if (currentUrl_ == url && (debounceTimer_.isActive() || currentProcess_ || imageLoadWatcher_)) {
+    const QString cacheKey = previewCacheKey(url, indexedMetadata);
+
+    if (currentUrl_ == url &&
+        currentCacheKey_ == cacheKey &&
+        (hasDisplayedPreview_ ||
+         debounceTimer_.isActive() ||
+         currentJob_ ||
+         currentProcess_ ||
+         imageLoadWatcher_ ||
+         dimensionsLoadWatcher_)) {
         return;
     }
 
@@ -269,10 +313,13 @@ void PreviewPane::previewUrl(
 
     cancelCurrentJob();
     cancelImageLoad();
+    cancelDimensionsLoad();
     debounceTimer_.stop();
 
     currentUrl_ = url;
+    currentCacheKey_ = cacheKey;
     currentIndexedMetadata_ = indexedMetadata;
+    hasDisplayedPreview_ = false;
 
     const QString localFilePath = url.toLocalFile();
     const QFileInfo fileInfo(localFilePath);
@@ -292,21 +339,18 @@ void PreviewPane::previewUrl(
     titleLabel_->setToolTip(toolTipText);
 
     QString metaText = generateMetadataHtml(fileInfo, currentIndexedMetadata_);
-    const bool indexedDirectory =
-        currentIndexedMetadata_ && currentIndexedMetadata_->isDirectory;
+    const bool isImage = isImageUrl(url, currentIndexedMetadata_);
 
-    if (!indexedDirectory && fileInfo.isFile() && isImageFile(fileInfo)) {
+    if (isImage) {
         metaText = metadataHtmlWithDimensionsPlaceholder(metaText);
     }
 
     currentMetadataText_ = metaText;
     metadataLabel_->setText(metaText);
 
-    const QString cacheKey = previewCacheKey(url);
-
     // Fast in-memory cache hit
     if (PreviewCacheEntry* cached = memoryCache_.object(cacheKey)) {
-        const QString cachedMetadataText = isImageUrl(url)
+        const QString cachedMetadataText = isImage
             ? metadataHtmlWithDimensions(metaText, cached->dimensions)
             : metaText;
 
@@ -345,21 +389,56 @@ void PreviewPane::onDebounceTimeout()
     currentJob_ = job;
 
     connect(job, &KIO::PreviewJob::gotPreview, this,
-            [this, url = currentUrl_, meta = currentMetadataText_, generation](const KFileItem& /*item*/, const QPixmap& preview) {
+            [this, url = currentUrl_, cacheKey = currentCacheKey_, meta = currentMetadataText_, generation](const KFileItem& /*item*/, const QPixmap& preview) {
                 if (generation != previewGeneration_ || currentUrl_ != url) {
                     return;
                 }
 
                 if (!preview.isNull()) {
-                    const bool sourceIsImage = isImageUrl(url);
-                    const QSize dimensions = sourceIsImage ? imageDimensions(url) : QSize();
-                    const QString metadataText = sourceIsImage
-                        ? metadataHtmlWithDimensions(meta, dimensions)
-                        : meta;
-                    const QString cacheKey = previewCacheKey(url);
+                    const bool sourceIsImage = isImageUrl(url, currentIndexedMetadata_);
+                    if (!sourceIsImage) {
+                        cachePreview(cacheKey, preview, false);
+                        setPreviewContent(preview, meta, false);
+                        return;
+                    }
 
-                    cachePreview(cacheKey, preview, false, dimensions);
-                    setPreviewContent(preview, metadataText, false);
+                    // Show thumbnail immediately and read image dimensions off the GUI thread.
+                    setPreviewContent(preview, meta, false);
+
+                    cancelDimensionsLoad();
+                    auto* watcher = new QFutureWatcher<DimensionsLoadResult>(this);
+                    dimensionsLoadWatcher_ = watcher;
+
+                    connect(watcher, &QFutureWatcher<DimensionsLoadResult>::finished, this, [this, watcher, preview]() {
+                        const DimensionsLoadResult result = watcher->result();
+
+                        if (dimensionsLoadWatcher_ == watcher) {
+                            dimensionsLoadWatcher_ = nullptr;
+                        }
+                        watcher->deleteLater();
+
+                        if (result.generation != previewGeneration_ || currentUrl_ != result.url) {
+                            return;
+                        }
+
+                        const QString metadataText =
+                            metadataHtmlWithDimensions(result.metadataText, result.dimensions);
+                        cachePreview(result.cacheKey, preview, false, result.dimensions);
+                        metadataLabel_->setText(metadataText);
+                    });
+
+                    watcher->setFuture(QtConcurrent::run(
+                        &previewPool_,
+                        [url, cacheKey, meta, generation]() {
+                            return DimensionsLoadResult{
+                                .url = url,
+                                .cacheKey = cacheKey,
+                                .metadataText = meta,
+                                .dimensions = imageDimensions(url),
+                                .generation = generation
+                            };
+                        }
+                    ));
                 }
             });
 
@@ -403,7 +482,7 @@ void PreviewPane::generateFallbackOrIcon(const QUrl& url, const QString& meta, q
     if (isImageFile(fileInfo)) {
         cancelImageLoad();
 
-        const QString cacheKey = previewCacheKey(url);
+        const QString cacheKey = previewCacheKey(url, currentIndexedMetadata_);
         const int targetW = previewTargetWidth();
 
         auto* watcher = new QFutureWatcher<ImageLoadResult>(this);
@@ -434,7 +513,7 @@ void PreviewPane::generateFallbackOrIcon(const QUrl& url, const QString& meta, q
             showThemeIcon(result.url, metadataHtmlWithDimensionsUnknown(result.metadataText), result.generation);
         });
 
-        watcher->setFuture(QtConcurrent::run([url, localPath, cacheKey, meta, targetW, generation]() {
+        watcher->setFuture(QtConcurrent::run(&previewPool_, [url, localPath, cacheKey, meta, targetW, generation]() {
             QImageReader reader(localPath);
             reader.setAutoTransform(true);
             reader.setDecideFormatFromContent(true);
@@ -469,7 +548,7 @@ void PreviewPane::generateVideoThumbnail(const QUrl& url, const QString& meta, q
     const QString localPath = url.toLocalFile();
     const int thumbRes = previewTargetWidth();
 
-    QString program = QStandardPaths::findExecutable(QStringLiteral("ffmpegthumbnailer"));
+    QString program = cachedFfmpegThumbnailerPath();
     QStringList args;
 
     if (!program.isEmpty()) {
@@ -478,7 +557,7 @@ void PreviewPane::generateVideoThumbnail(const QUrl& url, const QString& meta, q
              << QStringLiteral("-s") << QString::number(thumbRes)
              << QStringLiteral("-c") << QStringLiteral("png");
     } else {
-        program = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+        program = cachedFfmpegPath();
         if (!program.isEmpty()) {
             args << QStringLiteral("-loglevel") << QStringLiteral("error")
                  << QStringLiteral("-ss") << QStringLiteral("00:00:01")
@@ -503,7 +582,7 @@ void PreviewPane::generateAudioThumbnail(const QUrl& url, const QString& meta, q
     const QString localPath = url.toLocalFile();
     const int thumbRes = previewTargetWidth();
 
-    QString program = QStandardPaths::findExecutable(QStringLiteral("ffmpegthumbnailer"));
+    QString program = cachedFfmpegThumbnailerPath();
     QStringList args;
 
     if (!program.isEmpty()) {
@@ -512,7 +591,7 @@ void PreviewPane::generateAudioThumbnail(const QUrl& url, const QString& meta, q
              << QStringLiteral("-s") << QString::number(thumbRes)
              << QStringLiteral("-c") << QStringLiteral("png");
     } else {
-        program = QStandardPaths::findExecutable(QStringLiteral("ffmpeg"));
+        program = cachedFfmpegPath();
         if (!program.isEmpty()) {
             args << QStringLiteral("-loglevel") << QStringLiteral("error")
                  << QStringLiteral("-i") << localPath
@@ -624,7 +703,7 @@ void PreviewPane::runExternalThumbnailCommand(
                     if (img.loadFromData(data)) {
                         const QPixmap pixmap = QPixmap::fromImage(img);
 
-                        cachePreview(previewCacheKey(url), pixmap, false);
+                        cachePreview(previewCacheKey(url, currentIndexedMetadata_), pixmap, false);
                         setPreviewContent(pixmap, meta, false);
                         return;
                     }
@@ -663,10 +742,21 @@ void PreviewPane::showThemeIcon(const QUrl& url, const QString& meta, quint64 ge
     const QString localPath = url.toLocalFile();
     const QFileInfo fileInfo(localPath);
 
-    const QMimeType mimeType = mimeDatabase().mimeTypeForFile(fileInfo);
-    QIcon icon = QIcon::fromTheme(mimeType.iconName());
-    if (icon.isNull()) {
-        icon = QIcon::fromTheme(mimeType.genericIconName());
+    QIcon icon;
+    if (currentIndexedMetadata_ && currentIndexedMetadata_->isDirectory) {
+        icon = QIcon::fromTheme(
+            QStringLiteral("inode-directory"),
+            QIcon::fromTheme(QStringLiteral("folder"))
+        );
+    } else {
+        const QMimeType mimeType = mimeDatabase().mimeTypeForFile(
+            fileInfo.fileName(),
+            QMimeDatabase::MatchExtension
+        );
+        icon = QIcon::fromTheme(mimeType.iconName());
+        if (icon.isNull()) {
+            icon = QIcon::fromTheme(mimeType.genericIconName());
+        }
     }
     if (icon.isNull()) {
         icon = QIcon::fromTheme(QStringLiteral("unknown"));
@@ -683,7 +773,7 @@ void PreviewPane::showThemeIcon(const QUrl& url, const QString& meta, quint64 ge
     pixmap.setDevicePixelRatio(dpr);
 
     if (!pixmap.isNull()) {
-        cachePreview(previewCacheKey(url), pixmap, true);
+        cachePreview(previewCacheKey(url, currentIndexedMetadata_), pixmap, true);
         setPreviewContent(pixmap, meta, true);
         return;
     }
@@ -749,7 +839,10 @@ QString PreviewPane::generateMetadataHtmlWithOptionalDimensions(
             ? fileInfo.absoluteFilePath()
             : indexedMetadata->displayPath;
     } else {
-        const QMimeType mime = mimeDatabase().mimeTypeForFile(fileInfo);
+        const QMimeType mime = mimeDatabase().mimeTypeForFile(
+            fileInfo.fileName(),
+            QMimeDatabase::MatchExtension
+        );
         typeStr = mime.comment().isEmpty() ? mime.name() : mime.comment();
 
         sizeStr = fileInfo.isDir()
@@ -861,11 +954,12 @@ QString PreviewPane::metadataHtmlWithDimensionsText(const QString& metadataText,
 
 void PreviewPane::setPreviewContent(const QPixmap& pixmap, const QString& metadataText, bool isIcon)
 {
+    hasDisplayedPreview_ = true;
     previewImageWidget_->setPixmap(pixmap, isIcon);
     metadataLabel_->setText(metadataText);
 }
 
-void PreviewPane::cancelCurrentJob()
+void PreviewPane::cancelCurrentJob(bool forceImmediate)
 {
 #ifdef KERYTHING_WITH_KF6
     if (currentJob_) {
@@ -880,11 +974,27 @@ void PreviewPane::cancelCurrentJob()
         process->disconnect(this);
 
         if (process->state() != QProcess::NotRunning) {
-            process->terminate();
-
-            if (!process->waitForFinished(100)) {
+            if (forceImmediate) {
                 process->kill();
+                process->deleteLater();
+                return;
             }
+
+            // Terminate asynchronously so navigating away from a video/audio
+            // file never stalls the GUI thread with waitForFinished().
+            QPointer<QProcess> guarded(process);
+            connect(process, &QProcess::finished, process, &QObject::deleteLater);
+            process->terminate();
+            QTimer::singleShot(100, process, [guarded]() {
+                if (!guarded) {
+                    return;
+                }
+                if (guarded->state() != QProcess::NotRunning) {
+                    guarded->kill();
+                }
+                guarded->deleteLater();
+            });
+            return;
         }
 
         process->deleteLater();
@@ -906,6 +1016,21 @@ void PreviewPane::cancelImageLoad()
             watcher, &QObject::deleteLater);
 }
 
+void PreviewPane::cancelDimensionsLoad()
+{
+    if (!dimensionsLoadWatcher_) {
+        return;
+    }
+
+    auto* watcher = dimensionsLoadWatcher_.data();
+    dimensionsLoadWatcher_ = nullptr;
+
+    disconnect(watcher, nullptr, this, nullptr);
+
+    connect(watcher, &QFutureWatcher<DimensionsLoadResult>::finished,
+            watcher, &QObject::deleteLater);
+}
+
 void PreviewPane::cachePreview(const QString& cacheKey, const QPixmap& pixmap, bool isIcon, const QSize& dimensions)
 {
     if (cacheKey.isEmpty() || pixmap.isNull()) {
@@ -923,13 +1048,27 @@ void PreviewPane::cachePreview(const QString& cacheKey, const QPixmap& pixmap, b
     );
 }
 
-QString PreviewPane::previewCacheKey(const QUrl& url) const
+QString PreviewPane::previewCacheKey(
+    const QUrl& url,
+    const std::optional<PreviewMetadata>& indexedMetadata
+) const
 {
     if (!url.isLocalFile()) {
         return url.toString();
     }
 
-    const QFileInfo fileInfo(url.toLocalFile());
+    const QString localPath = url.toLocalFile();
+    if (indexedMetadata) {
+        return QStringLiteral("%1|%2|%3|%4")
+            .arg(
+                localPath,
+                QString::number(indexedMetadata->size),
+                QString::number(indexedMetadata->modificationTime),
+                QString::number(previewTargetWidth())
+            );
+    }
+
+    const QFileInfo fileInfo(localPath);
 
     return QStringLiteral("%1|%2|%3|%4")
         .arg(
@@ -964,13 +1103,20 @@ int PreviewPane::pixmapCacheCostKiB(const QPixmap& pixmap)
     return static_cast<int>(std::max<qint64>(1, bytes / 1024));
 }
 
-bool PreviewPane::isImageUrl(const QUrl& url)
+bool PreviewPane::isImageUrl(
+    const QUrl& url,
+    const std::optional<PreviewMetadata>& indexedMetadata
+)
 {
     if (!url.isLocalFile()) {
         return false;
     }
 
     const QFileInfo fileInfo(url.toLocalFile());
+    if (indexedMetadata) {
+        return !indexedMetadata->isDirectory && isImageFile(fileInfo);
+    }
+
     return fileInfo.isFile() && isImageFile(fileInfo);
 }
 

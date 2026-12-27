@@ -13,6 +13,7 @@
 #include <QPixmap>
 #include <QPointer>
 #include <QProcess>
+#include <QThreadPool>
 #include <QTimer>
 #include <QUrl>
 #include <QWidget>
@@ -74,6 +75,14 @@ private:
         quint64 generation = 0;
     };
 
+    struct DimensionsLoadResult {
+        QUrl url;
+        QString cacheKey;
+        QString metadataText;
+        QSize dimensions;
+        quint64 generation = 0;
+    };
+
     static const QMimeDatabase& mimeDatabase();
     void setPreviewContent(const QPixmap& pixmap, const QString& metadataText, bool isIcon);
     static QString generateMetadataHtml(const QFileInfo& fileInfo);
@@ -102,14 +111,21 @@ private:
         const QStringList& args
     );
     void showThemeIcon(const QUrl& url, const QString& meta, quint64 generation);
-    void cancelCurrentJob();
+    void cancelCurrentJob(bool forceImmediate = false);
     void cancelImageLoad();
+    void cancelDimensionsLoad();
     void cachePreview(const QString& cacheKey, const QPixmap& pixmap, bool isIcon, const QSize& dimensions = {});
-    QString previewCacheKey(const QUrl& url) const;
+    QString previewCacheKey(
+        const QUrl& url,
+        const std::optional<PreviewMetadata>& indexedMetadata = std::nullopt
+    ) const;
     int previewTargetWidth() const;
     static int pixmapCacheCostKiB(const QPixmap& pixmap);
     static QSize imageDimensions(const QUrl& url);
-    static bool isImageUrl(const QUrl& url);
+    static bool isImageUrl(
+        const QUrl& url,
+        const std::optional<PreviewMetadata>& indexedMetadata = std::nullopt
+    );
     static bool isImageFile(const QFileInfo& fileInfo);
     static bool isVideoFile(const QFileInfo& fileInfo);
     static bool isAudioFile(const QFileInfo& fileInfo);
@@ -120,17 +136,21 @@ private:
 
     QTimer debounceTimer_;
     QUrl currentUrl_;
+    QString currentCacheKey_;
     QString currentMetadataText_;
     std::optional<PreviewMetadata> currentIndexedMetadata_;
+    bool hasDisplayedPreview_ = false;
     quint64 previewGeneration_ = 0;
 
     QCache<QString, PreviewCacheEntry> memoryCache_;
+    QThreadPool previewPool_;
 
 #ifdef KERYTHING_WITH_KF6
     QPointer<KIO::PreviewJob> currentJob_;
 #endif
     QPointer<QProcess> currentProcess_;
     QPointer<QFutureWatcher<ImageLoadResult>> imageLoadWatcher_;
+    QPointer<QFutureWatcher<DimensionsLoadResult>> dimensionsLoadWatcher_;
 };
 
 #endif // KERYTHING_PREVIEWPANE_H

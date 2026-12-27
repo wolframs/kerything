@@ -1142,6 +1142,33 @@ bool FileModel::isMountedRow(const int row) const
     );
 }
 
+bool FileModel::isDirectoryRow(const int row) const
+{
+    if (row < 0 || row >= static_cast<int>(searchResults_.size())) {
+        return false;
+    }
+
+    if (!controller_ || !controller_->indexController()) {
+        return false;
+    }
+
+    const auto handle = searchResults_[row];
+
+    return controller_->indexController()->withDeviceIndexRead(
+        handle.indexId,
+        [&](const IndexController::DeviceIndex* deviceIndex) -> bool {
+            if (!deviceIndex ||
+                !deviceIndex->isReady ||
+                static_cast<uint8_t>(deviceIndex->generation) != handle.generation ||
+                handle.recordIdx >= deviceIndex->fileRecords.size()) {
+                return false;
+            }
+
+            return (deviceIndex->fileRecords[handle.recordIdx].flags & FileRecord_IsDir) != 0;
+        }
+    );
+}
+
 FileModel::SelectionSummary FileModel::selectionSummary(const QItemSelection& selection) const
 {
     SelectionSummary summary;

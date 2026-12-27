@@ -42,6 +42,7 @@
 #include <QWindow>
 
 #ifdef KERYTHING_WITH_KF6
+#include <sys/stat.h>
 #include <QMimeDatabase>
 #include <QMimeType>
 
@@ -3953,26 +3954,42 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
         );
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
-    const qsizetype mountedCount = model_ ? model_->mountedRowCount(selectedRows) : 0;
+    const QItemSelection selection = tableView_->selectionModel()->selection();
+    const FileModel::SelectionRowCounts rowCounts =
+        model_ ? model_->selectionRowCounts(selection) : FileModel::SelectionRowCounts{};
+    const qsizetype selectedCount = rowCounts.selectedCount;
+    const qsizetype mountedCount = rowCounts.mountedCount;
 
 #ifdef KERYTHING_WITH_KF6
+    // Cap per-file KDE service menu probing on huge selections and derive MIME
+    // types from indexed flags + extension instead of opening files on the GUI thread.
+    static constexpr qsizetype MaxKdeContextMenuItems = 256;
     KFileItemList kdeItems;
 
-    if (model_) {
-        for (const QModelIndex& index : selectedRows) {
-            if (!index.isValid()) {
+    if (model_ && mountedCount > 0 && mountedCount <= MaxKdeContextMenuItems) {
+        static const QMimeDatabase mimeDb;
+        kdeItems.reserve(static_cast<int>(mountedCount));
+
+        for (const QItemSelectionRange& range : selection) {
+            if (range.model() != model_ || !range.isValid() || range.left() != 0) {
                 continue;
             }
 
-            const std::optional<QUrl> url = model_->localUrlForRow(index.row());
-            if (!url) {
-                continue;
-            }
+            const int top = std::max(0, range.top());
+            const int bottom = std::min(model_->rowCount() - 1, range.bottom());
 
-            KFileItem item(*url);
-            item.determineMimeType();
-            kdeItems.append(item);
+            for (int row = top; row <= bottom; ++row) {
+                const std::optional<QUrl> url = model_->localUrlForRow(row);
+                if (!url) {
+                    continue;
+                }
+
+                const bool isDir = model_->isDirectoryRow(row);
+                const QString mimeName = isDir
+                    ? QStringLiteral("inode/directory")
+                    : mimeDb.mimeTypeForFile(url->toLocalFile(), QMimeDatabase::MatchExtension).name();
+                kdeItems.append(KFileItem(*url, mimeName, isDir ? S_IFDIR : S_IFREG));
+            }
         }
     }
 
@@ -4001,7 +4018,7 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
     }
 #endif
 
-    if (!selectedRows.isEmpty() && mountedCount == 0) {
+    if (selectedCount > 0 && mountedCount == 0) {
         menu.addSeparator();
 
         auto* unavailableAction = menu.addAction(
@@ -4028,7 +4045,7 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
             {},
             QStringList{QStringLiteral("setfoldericonitemaction")}
         );
-    } else if (!selectedRows.isEmpty() && mountedCount == 0) {
+    } else if (selectedCount > 0 && mountedCount == 0) {
         menu.addSeparator();
 
         auto* kdeUnavailableAction = menu.addAction(
@@ -4359,12 +4376,13 @@ void MainWindow::copyParentPaths()
         const std::optional<QUrl> url = model_->localUrlForRow(index.row());
 
         if (url) {
-            const QFileInfo fileInfo(url->toLocalFile());
-            parentPaths.append(QDir::cleanPath(
-                fileInfo.isDir()
-                    ? fileInfo.absoluteFilePath()
-                    : fileInfo.absolutePath()
-            ));
+            const QString localPath = url->toLocalFile();
+            if (model_->isDirectoryRow(index.row())) {
+                parentPaths.append(QDir::cleanPath(localPath));
+            } else {
+                const QFileInfo fileInfo(localPath);
+                parentPaths.append(QDir::cleanPath(fileInfo.absolutePath()));
+            }
             continue;
         }
 

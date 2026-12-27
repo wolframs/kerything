@@ -157,6 +157,11 @@ public:
     [[nodiscard]] bool isMountedRow(int row) const;
 
     /**
+     * @brief Returns true if the indexed record for this row is a directory.
+     */
+    [[nodiscard]] bool isDirectoryRow(int row) const;
+
+    /**
      * @brief Counts how many of the given rows currently resolve to mounted local paths.
      */
     [[nodiscard]] qsizetype mountedRowCount(const QModelIndexList& rows) const;
