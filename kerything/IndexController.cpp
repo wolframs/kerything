@@ -1711,7 +1711,8 @@ namespace {
             trigrams.push_back({
                 trigram,
                 trigramPostingCount(index.trigramRanges, trigram) +
-                trigramPostingCount(index.liveDeltaFlatIndex, trigram)
+                trigramPostingCount(index.liveDeltaFlatIndex, trigram) +
+                trigramPostingCount(index.liveDeltaTrigramRecent, trigram)
             });
         }
 
@@ -1741,7 +1742,8 @@ namespace {
         for (QueryTrigram& queryTrigram : trigrams) {
             queryTrigram.postingCount =
                 trigramPostingCount(index.trigramRanges, queryTrigram.trigram) +
-                trigramPostingCount(index.liveDeltaFlatIndex, queryTrigram.trigram);
+                trigramPostingCount(index.liveDeltaFlatIndex, queryTrigram.trigram) +
+                trigramPostingCount(index.liveDeltaTrigramRecent, queryTrigram.trigram);
         }
 
         std::sort(
@@ -1775,7 +1777,8 @@ namespace {
                     QueryGramKind::Trigram,
                     trigram,
                     trigramPostingCount(index.trigramRanges, trigram) +
-                    trigramPostingCount(index.liveDeltaFlatIndex, trigram)
+                    trigramPostingCount(index.liveDeltaFlatIndex, trigram) +
+                    trigramPostingCount(index.liveDeltaTrigramRecent, trigram)
                 });
             }
         } else if (keyword.size() == 2) {
@@ -1785,7 +1788,8 @@ namespace {
                 QueryGramKind::Bigram,
                 bigram,
                 trigramPostingCount(index.bigramRanges, bigram) +
-                trigramPostingCount(index.liveDeltaBigramFlatIndex, bigram)
+                trigramPostingCount(index.liveDeltaBigramFlatIndex, bigram) +
+                trigramPostingCount(index.liveDeltaBigramRecent, bigram)
             });
         }
 
@@ -1820,11 +1824,13 @@ namespace {
             if (queryGram.kind == QueryGramKind::Bigram) {
                 queryGram.postingCount =
                     trigramPostingCount(index.bigramRanges, queryGram.gram) +
-                    trigramPostingCount(index.liveDeltaBigramFlatIndex, queryGram.gram);
+                    trigramPostingCount(index.liveDeltaBigramFlatIndex, queryGram.gram) +
+                    trigramPostingCount(index.liveDeltaBigramRecent, queryGram.gram);
             } else {
                 queryGram.postingCount =
                     trigramPostingCount(index.trigramRanges, queryGram.gram) +
-                    trigramPostingCount(index.liveDeltaFlatIndex, queryGram.gram);
+                    trigramPostingCount(index.liveDeltaFlatIndex, queryGram.gram) +
+                    trigramPostingCount(index.liveDeltaTrigramRecent, queryGram.gram);
             }
         }
 
@@ -2023,7 +2029,9 @@ namespace {
             return false;
         }
 
-        const bool hasLiveDelta = !index.liveDeltaFlatIndex.empty();
+        const bool hasLiveDelta =
+            !index.liveDeltaFlatIndex.empty() ||
+            !index.liveDeltaTrigramRecent.empty();
 
         if (firstTrigram) {
             candidates.reserve(postingCount);
@@ -2038,13 +2046,25 @@ namespace {
             );
 
             if (hasLiveDelta) {
-                forEachRecordIdxForTrigram(
-                    index.liveDeltaFlatIndex,
-                    trigram,
-                    [&](uint32_t recordIdx) {
-                        candidates.push_back(recordIdx);
-                    }
-                );
+                if (!index.liveDeltaFlatIndex.empty()) {
+                    forEachRecordIdxForTrigram(
+                        index.liveDeltaFlatIndex,
+                        trigram,
+                        [&](uint32_t recordIdx) {
+                            candidates.push_back(recordIdx);
+                        }
+                    );
+                }
+
+                if (!index.liveDeltaTrigramRecent.empty()) {
+                    forEachRecordIdxForTrigram(
+                        index.liveDeltaTrigramRecent,
+                        trigram,
+                        [&](uint32_t recordIdx) {
+                            candidates.push_back(recordIdx);
+                        }
+                    );
+                }
 
                 std::sort(candidates.begin(), candidates.end());
                 candidates.erase(
@@ -2070,13 +2090,25 @@ namespace {
         );
 
         if (hasLiveDelta) {
-            forEachRecordIdxForTrigram(
-                index.liveDeltaFlatIndex,
-                trigram,
-                [&](uint32_t recordIdx) {
-                    trigramRecordIndices.push_back(recordIdx);
-                }
-            );
+            if (!index.liveDeltaFlatIndex.empty()) {
+                forEachRecordIdxForTrigram(
+                    index.liveDeltaFlatIndex,
+                    trigram,
+                    [&](uint32_t recordIdx) {
+                        trigramRecordIndices.push_back(recordIdx);
+                    }
+                );
+            }
+
+            if (!index.liveDeltaTrigramRecent.empty()) {
+                forEachRecordIdxForTrigram(
+                    index.liveDeltaTrigramRecent,
+                    trigram,
+                    [&](uint32_t recordIdx) {
+                        trigramRecordIndices.push_back(recordIdx);
+                    }
+                );
+            }
 
             std::sort(trigramRecordIndices.begin(), trigramRecordIndices.end());
             trigramRecordIndices.erase(
@@ -2101,7 +2133,9 @@ namespace {
             return false;
         }
 
-        const bool hasLiveDelta = !index.liveDeltaBigramFlatIndex.empty();
+        const bool hasLiveDelta =
+            !index.liveDeltaBigramFlatIndex.empty() ||
+            !index.liveDeltaBigramRecent.empty();
 
         if (firstGram) {
             candidates.reserve(postingCount);
@@ -2116,13 +2150,25 @@ namespace {
             );
 
             if (hasLiveDelta) {
-                forEachRecordIdxForTrigram(
-                    index.liveDeltaBigramFlatIndex,
-                    bigram,
-                    [&](uint32_t recordIdx) {
-                        candidates.push_back(recordIdx);
-                    }
-                );
+                if (!index.liveDeltaBigramFlatIndex.empty()) {
+                    forEachRecordIdxForTrigram(
+                        index.liveDeltaBigramFlatIndex,
+                        bigram,
+                        [&](uint32_t recordIdx) {
+                            candidates.push_back(recordIdx);
+                        }
+                    );
+                }
+
+                if (!index.liveDeltaBigramRecent.empty()) {
+                    forEachRecordIdxForTrigram(
+                        index.liveDeltaBigramRecent,
+                        bigram,
+                        [&](uint32_t recordIdx) {
+                            candidates.push_back(recordIdx);
+                        }
+                    );
+                }
 
                 std::sort(candidates.begin(), candidates.end());
                 candidates.erase(
@@ -2148,13 +2194,25 @@ namespace {
         );
 
         if (hasLiveDelta) {
-            forEachRecordIdxForTrigram(
-                index.liveDeltaBigramFlatIndex,
-                bigram,
-                [&](uint32_t recordIdx) {
-                    bigramRecordIndices.push_back(recordIdx);
-                }
-            );
+            if (!index.liveDeltaBigramFlatIndex.empty()) {
+                forEachRecordIdxForTrigram(
+                    index.liveDeltaBigramFlatIndex,
+                    bigram,
+                    [&](uint32_t recordIdx) {
+                        bigramRecordIndices.push_back(recordIdx);
+                    }
+                );
+            }
+
+            if (!index.liveDeltaBigramRecent.empty()) {
+                forEachRecordIdxForTrigram(
+                    index.liveDeltaBigramRecent,
+                    bigram,
+                    [&](uint32_t recordIdx) {
+                        bigramRecordIndices.push_back(recordIdx);
+                    }
+                );
+            }
 
             std::sort(bigramRecordIndices.begin(), bigramRecordIndices.end());
             bigramRecordIndices.erase(
@@ -3250,6 +3308,8 @@ void IndexController::DeviceIndex::buildBigramIndexParallel()
 #endif
 
     liveDeltaBigramFlatIndex.clear();
+    liveDeltaBigramRecent.clear();
+    sortedLiveDeltaBigramRecentCount = 0;
 
     std::size_t totalBigrams = 0;
 
@@ -3420,21 +3480,16 @@ quint64 IndexController::addDevice(
             deviceIndex.bigramRanges.clear();
             deviceIndex.bigramPostings.clear();
             deviceIndex.liveDeltaFlatIndex.clear();
+            deviceIndex.liveDeltaTrigramRecent.clear();
+            deviceIndex.sortedLiveDeltaTrigramRecentCount = 0;
             deviceIndex.liveDeltaBigramFlatIndex.clear();
+            deviceIndex.liveDeltaBigramRecent.clear();
+            deviceIndex.sortedLiveDeltaBigramRecentCount = 0;
             deviceIndex.recordsByExtension.clear();
             deviceIndex.extensionIndexEntryCount = 0;
             deviceIndex.extensionIndexLiveDeltaEntries = 0;
             deviceIndex.fsIndexRefStorage = DeviceIndex::FsIndexRefStorage::UInt64;
-            deviceIndex.directoryFsIndexRecordRefs32.clear();
-            deviceIndex.directoryFsIndexRecordRefs64.clear();
-            deviceIndex.liveDirectoryFsIndexRecordRefs32.clear();
-            deviceIndex.liveDirectoryFsIndexRecordRefs64.clear();
-            deviceIndex.fsIndexRecordRefs32.clear();
-            deviceIndex.fsIndexRecordRefs64.clear();
-            deviceIndex.liveFsIndexRecordRefs32.clear();
-            deviceIndex.liveFsIndexRecordRefs64.clear();
-            deviceIndex.namespacedDirectoryFsIndexRecordRefs.clear();
-            deviceIndex.namespacedFsIndexRecordRefs.clear();
+            deviceIndex.clearFsIndexRefStorage();
             deviceIndex.clearChildRecordIndex();
             deviceIndex.fsIndexLookupScratch.clear();
             deviceIndex.generation++;
@@ -4123,18 +4178,30 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         );
 
         DeviceIndex::reserveWithGeometricGrowth(
-            targetIndex->liveDeltaFlatIndex,
-            targetIndex->liveDeltaFlatIndex.size() + estimatedTrigramsToAppend,
+            targetIndex->liveDeltaTrigramRecent,
+            targetIndex->liveDeltaTrigramRecent.size() + estimatedTrigramsToAppend,
             4096
         );
 
         DeviceIndex::reserveWithGeometricGrowth(
-            targetIndex->liveDeltaBigramFlatIndex,
-            targetIndex->liveDeltaBigramFlatIndex.size() + estimatedBigramsToAppend,
+            targetIndex->liveDeltaBigramRecent,
+            targetIndex->liveDeltaBigramRecent.size() + estimatedBigramsToAppend,
             4096
         );
 
-        if (targetIndex->fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
+        if (useNamespaces) {
+            DeviceIndex::reserveWithGeometricGrowth(
+                targetIndex->liveNamespacedFsIndexRecordRefs,
+                targetIndex->liveNamespacedFsIndexRecordRefs.size() + pendingUpserts.size(),
+                MinLiveDeltaElements
+            );
+
+            DeviceIndex::reserveWithGeometricGrowth(
+                targetIndex->liveNamespacedDirectoryFsIndexRecordRefs,
+                targetIndex->liveNamespacedDirectoryFsIndexRecordRefs.size() + estimatedDirectoriesToAppend,
+                256
+            );
+        } else if (targetIndex->fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
             DeviceIndex::reserveWithGeometricGrowth(
                 targetIndex->liveFsIndexRecordRefs32,
                 targetIndex->liveFsIndexRecordRefs32.size() + pendingUpserts.size(),
@@ -4202,8 +4269,6 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
             }
         }
     }
-
-    bool fsIndexMapsNeedRebuild = false;
 
     qsizetype deleteLookupsFound = 0;
     qsizetype deleteLookupsMissing = 0;
@@ -4456,14 +4521,12 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
 
                         markDeletedTreeTotalDeleted += deletedDestinationCount;
 
-                        if (deletedDestinationDirectory) {
-                            fsIndexMapsNeedRebuild = true;
-                        }
-
                         if (deletedDestinationCount > 0) {
                             targetIndex->extensionIndexLiveDeltaEntries +=
                                 static_cast<std::size_t>(deletedDestinationCount);
                             targetIndex->childRecordIndexLiveDeltaEntries +=
+                                static_cast<std::size_t>(deletedDestinationCount);
+                            targetIndex->fsIndexLiveDeltaEntries +=
                                 static_cast<std::size_t>(deletedDestinationCount);
                             result.deleted += deletedDestinationCount;
                         }
@@ -4478,10 +4541,6 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
                         consumedUpserts[matchingUpsertIdx] = 1;
                         trigramIndexNeedsSort = true;
 
-                        if (useNamespaces) {
-                            fsIndexMapsNeedRebuild = true;
-                        }
-
                         ++result.upserted;
                         continue;
                     }
@@ -4495,14 +4554,12 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
 
                 markDeletedTreeTotalDeleted += deletedCount;
 
-                if (deletedDirectory) {
-                    fsIndexMapsNeedRebuild = true;
-                }
-
                 if (deletedCount > 0) {
                     targetIndex->extensionIndexLiveDeltaEntries +=
                         static_cast<std::size_t>(deletedCount);
                     targetIndex->childRecordIndexLiveDeltaEntries +=
+                        static_cast<std::size_t>(deletedCount);
+                    targetIndex->fsIndexLiveDeltaEntries +=
                         static_cast<std::size_t>(deletedCount);
                     result.deleted += deletedCount;
                 }
@@ -4572,14 +4629,6 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
                         trigramIndexNeedsSort = true;
                         break;
 
-                    case UpsertApplyResult::AppliedNeedsFsIndexRebuild:
-                        ++result.upserted;
-                        ++passApplied;
-                        madeProgress = true;
-                        trigramIndexNeedsSort = true;
-                        fsIndexMapsNeedRebuild = true;
-                        break;
-
                     case UpsertApplyResult::MissingParent:
                         ++passMissingParent;
                         stillPending.push_back(operation);
@@ -4620,17 +4669,6 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         }
     }
 
-    if (fsIndexMapsNeedRebuild) {
-        PhaseTimer timer(
-            QStringLiteral("live batch #%1 rebuild fs index maps").arg(liveBatchDebugId),
-            10
-        );
-
-        // Rebuild inode maps so deleted/replaced records no longer participate
-        // in metadata updates, parent lookup, or future live-update matching.
-        targetIndex->rebuildFsIndexMaps();
-    }
-
     if (trigramIndexNeedsSort) {
         PhaseTimer timer(
             QStringLiteral("live batch #%1 sort live update trigram index").arg(liveBatchDebugId),
@@ -4668,6 +4706,8 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         targetIndex->sortAndDeduplicateLiveParentRecordRefs();
     }
 
+    bool didHeavyLiveRebuild = false;
+
     if (targetIndex->shouldRebuildChildRecordIndexAfterLiveUpdates()) {
         PhaseTimer timer(
             QStringLiteral("live batch #%1 rebuild parent-child index").arg(liveBatchDebugId),
@@ -4675,6 +4715,7 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         );
 
         targetIndex->rebuildChildRecordIndex();
+        didHeavyLiveRebuild = true;
     }
 
     if (shouldRebuildFsIndexAfterLiveUpdates(*targetIndex)) {
@@ -4684,6 +4725,7 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         );
 
         rebuildFsIndexAfterLiveUpdates(*targetIndex);
+        didHeavyLiveRebuild = true;
     }
 
     if (shouldRebuildTrigramIndexAfterLiveUpdates(*targetIndex)) {
@@ -4693,6 +4735,7 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         );
 
         rebuildTrigramIndexAfterLiveUpdates(*targetIndex);
+        didHeavyLiveRebuild = true;
     }
 
     if (shouldRebuildBigramIndexAfterLiveUpdates(*targetIndex)) {
@@ -4702,6 +4745,7 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         );
 
         rebuildBigramIndexAfterLiveUpdates(*targetIndex);
+        didHeavyLiveRebuild = true;
     }
 
     if (shouldRebuildExtensionIndexAfterLiveUpdates(*targetIndex)) {
@@ -4711,6 +4755,7 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         );
 
         rebuildExtensionIndexAfterLiveUpdates(*targetIndex);
+        didHeavyLiveRebuild = true;
     }
 
     if (targetIndex->fsType.compare(QStringLiteral("btrfs"), Qt::CaseInsensitive) == 0 &&
@@ -4758,6 +4803,13 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
               << " extensionIndexEntries=" << targetIndex->extensionIndexEntryCount
               << "\n";
 #endif
+
+    if (didHeavyLiveRebuild) {
+        lock.unlock();
+#if defined(__GLIBC__)
+        ::malloc_trim(0);
+#endif
+    }
 
     return result;
 }
@@ -5205,8 +5257,12 @@ QString IndexController::memoryStatsText() const
         const quint64 trigramPostingsBytes = vectorCapacityBytes(device.trigramPostings);
         const quint64 bigramRangesBytes = vectorCapacityBytes(device.bigramRanges);
         const quint64 bigramPostingsBytes = vectorCapacityBytes(device.bigramPostings);
-        const quint64 liveDeltaFlatIndexBytes = vectorCapacityBytes(device.liveDeltaFlatIndex);
-        const quint64 liveDeltaBigramFlatIndexBytes = vectorCapacityBytes(device.liveDeltaBigramFlatIndex);
+        const quint64 liveDeltaFlatIndexBytes =
+            vectorCapacityBytes(device.liveDeltaFlatIndex) +
+            vectorCapacityBytes(device.liveDeltaTrigramRecent);
+        const quint64 liveDeltaBigramFlatIndexBytes =
+            vectorCapacityBytes(device.liveDeltaBigramFlatIndex) +
+            vectorCapacityBytes(device.liveDeltaBigramRecent);
         const quint64 directoryFsIndexRecordRefs32Bytes =
             vectorCapacityBytes(device.directoryFsIndexRecordRefs32);
         const quint64 directoryFsIndexRecordRefs64Bytes =
@@ -5224,9 +5280,11 @@ QString IndexController::memoryStatsText() const
         const quint64 liveFsIndexRecordRefs64Bytes =
             vectorCapacityBytes(device.liveFsIndexRecordRefs64);
         const quint64 namespacedDirectoryFsIndexRecordRefsBytes =
-            vectorCapacityBytes(device.namespacedDirectoryFsIndexRecordRefs);
+            vectorCapacityBytes(device.namespacedDirectoryFsIndexRecordRefs) +
+            vectorCapacityBytes(device.liveNamespacedDirectoryFsIndexRecordRefs);
         const quint64 namespacedFsIndexRecordRefsBytes =
-            vectorCapacityBytes(device.namespacedFsIndexRecordRefs);
+            vectorCapacityBytes(device.namespacedFsIndexRecordRefs) +
+            vectorCapacityBytes(device.liveNamespacedFsIndexRecordRefs);
         const quint64 childRecordOffsetsBytes =
             vectorCapacityBytes(device.childRecordOffsets);
         const quint64 childRecordRefsBytes =
@@ -6587,14 +6645,18 @@ bool IndexController::appendBigramsForRecord(
 
 bool IndexController::shouldRebuildTrigramIndexAfterLiveUpdates(const DeviceIndex& deviceIndex)
 {
-    if (deviceIndex.liveDeltaFlatIndex.empty()) {
+    const std::size_t liveDeltaCount =
+        deviceIndex.liveDeltaFlatIndex.size() +
+        deviceIndex.liveDeltaTrigramRecent.size();
+
+    if (liveDeltaCount == 0) {
         return false;
     }
 
     static constexpr std::size_t LiveDeltaRebuildMinEntries = 100'000;
     static constexpr std::size_t LiveDeltaRebuildRatioDivisor = 10;
 
-    if (deviceIndex.liveDeltaFlatIndex.size() < LiveDeltaRebuildMinEntries) {
+    if (liveDeltaCount < LiveDeltaRebuildMinEntries) {
         return false;
     }
 
@@ -6605,20 +6667,24 @@ bool IndexController::shouldRebuildTrigramIndexAfterLiveUpdates(const DeviceInde
         return true;
     }
 
-    return deviceIndex.liveDeltaFlatIndex.size() >=
+    return liveDeltaCount >=
            mainPostingCount / LiveDeltaRebuildRatioDivisor;
 }
 
 bool IndexController::shouldRebuildBigramIndexAfterLiveUpdates(const DeviceIndex& deviceIndex)
 {
-    if (deviceIndex.liveDeltaBigramFlatIndex.empty()) {
+    const std::size_t liveDeltaCount =
+        deviceIndex.liveDeltaBigramFlatIndex.size() +
+        deviceIndex.liveDeltaBigramRecent.size();
+
+    if (liveDeltaCount == 0) {
         return false;
     }
 
     static constexpr std::size_t LiveDeltaRebuildMinEntries = 100'000;
     static constexpr std::size_t LiveDeltaRebuildRatioDivisor = 10;
 
-    if (deviceIndex.liveDeltaBigramFlatIndex.size() < LiveDeltaRebuildMinEntries) {
+    if (liveDeltaCount < LiveDeltaRebuildMinEntries) {
         return false;
     }
 
@@ -6629,7 +6695,7 @@ bool IndexController::shouldRebuildBigramIndexAfterLiveUpdates(const DeviceIndex
         return true;
     }
 
-    return deviceIndex.liveDeltaBigramFlatIndex.size() >=
+    return liveDeltaCount >=
            mainPostingCount / LiveDeltaRebuildRatioDivisor;
 }
 
@@ -6641,38 +6707,50 @@ void IndexController::rebuildTrigramIndexAfterLiveUpdates(DeviceIndex& deviceInd
               << " ranges=" << deviceIndex.trigramRanges.size()
               << " compressedPostingBytes=" << deviceIndex.trigramPostings.size()
               << " liveDeltaFlatIndex=" << deviceIndex.liveDeltaFlatIndex.size()
+              << " liveDeltaTrigramRecent=" << deviceIndex.liveDeltaTrigramRecent.size()
               << "\n";
 #endif
 
-    std::vector<TrigramEntry> rebuiltIndex;
+    const std::size_t numRecords = deviceIndex.fileRecords.size();
+    std::vector<std::size_t> startOffsets(numRecords);
+    std::size_t totalTrigrams = 0;
 
-    std::size_t estimatedTrigrams = 0;
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            continue;
-        }
-
-        const std::string_view name = deviceIndex.lowercaseRecordName(recordIdx);
-        if (name.size() >= 3) {
-            estimatedTrigrams += name.size() - 2;
+    for (std::size_t i = 0; i < numRecords; ++i) {
+        startOffsets[i] = totalTrigrams;
+        if (!deviceIndex.isDeletedRecord(static_cast<uint32_t>(i))) {
+            const std::string_view name =
+                deviceIndex.lowercaseRecordName(deviceIndex.fileRecords[i], static_cast<uint32_t>(i));
+            if (name.size() >= 3) {
+                totalTrigrams += name.size() - 2;
+            }
         }
     }
 
-    rebuiltIndex.reserve(estimatedTrigrams);
+    std::vector<TrigramEntry> rebuiltIndex(totalTrigrams);
+    std::vector<uint32_t> workIndices(numRecords);
+    std::iota(workIndices.begin(), workIndices.end(), uint32_t{0});
 
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            continue;
+    std::for_each(
+        std::execution::par,
+        workIndices.begin(),
+        workIndices.end(),
+        [&](uint32_t i) {
+            if (deviceIndex.isDeletedRecord(i)) {
+                return;
+            }
+            const std::string_view name =
+                deviceIndex.lowercaseRecordName(deviceIndex.fileRecords[i], i);
+            if (name.size() < 3) {
+                return;
+            }
+            std::size_t writePos = startOffsets[i];
+            for (std::size_t j = 0; j <= name.size() - 3; ++j) {
+                rebuiltIndex[writePos++] = {makeTrigram(name, j), i};
+            }
         }
+    );
 
-        appendTrigramsForRecord(deviceIndex, recordIdx, rebuiltIndex);
-    }
-
-    static constexpr std::size_t ParallelSortThreshold = 500;
+    static constexpr std::size_t ParallelSortThreshold = 16'384;
 
     if (rebuiltIndex.size() >= ParallelSortThreshold) {
         std::sort(
@@ -6703,7 +6781,9 @@ void IndexController::rebuildTrigramIndexAfterLiveUpdates(DeviceIndex& deviceInd
         deviceIndex.trigramPostings
     );
 
-    deviceIndex.liveDeltaFlatIndex.clear();
+    std::vector<TrigramEntry>{}.swap(deviceIndex.liveDeltaFlatIndex);
+    std::vector<TrigramEntry>{}.swap(deviceIndex.liveDeltaTrigramRecent);
+    deviceIndex.sortedLiveDeltaTrigramRecentCount = 0;
 
 #ifdef KERYTHING_ENABLE_LOGGING
     std::cerr << "Finished rebuilding compact trigram index after live updates"
@@ -6722,38 +6802,50 @@ void IndexController::rebuildBigramIndexAfterLiveUpdates(DeviceIndex& deviceInde
               << " ranges=" << deviceIndex.bigramRanges.size()
               << " compressedPostingBytes=" << deviceIndex.bigramPostings.size()
               << " liveDeltaBigramFlatIndex=" << deviceIndex.liveDeltaBigramFlatIndex.size()
+              << " liveDeltaBigramRecent=" << deviceIndex.liveDeltaBigramRecent.size()
               << "\n";
 #endif
 
-    std::vector<BigramEntry> rebuiltIndex;
+    const std::size_t numRecords = deviceIndex.fileRecords.size();
+    std::vector<std::size_t> startOffsets(numRecords);
+    std::size_t totalBigrams = 0;
 
-    std::size_t estimatedBigrams = 0;
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            continue;
-        }
-
-        const std::string_view name = deviceIndex.lowercaseRecordName(recordIdx);
-        if (name.size() >= 2) {
-            estimatedBigrams += name.size() - 1;
+    for (std::size_t i = 0; i < numRecords; ++i) {
+        startOffsets[i] = totalBigrams;
+        if (!deviceIndex.isDeletedRecord(static_cast<uint32_t>(i))) {
+            const std::string_view name =
+                deviceIndex.lowercaseRecordName(deviceIndex.fileRecords[i], static_cast<uint32_t>(i));
+            if (name.size() >= 2) {
+                totalBigrams += name.size() - 1;
+            }
         }
     }
 
-    rebuiltIndex.reserve(estimatedBigrams);
+    std::vector<BigramEntry> rebuiltIndex(totalBigrams);
+    std::vector<uint32_t> workIndices(numRecords);
+    std::iota(workIndices.begin(), workIndices.end(), uint32_t{0});
 
-    for (uint32_t recordIdx = 0;
-         recordIdx < static_cast<uint32_t>(deviceIndex.fileRecords.size());
-         ++recordIdx) {
-        if (deviceIndex.isDeletedRecord(recordIdx)) {
-            continue;
+    std::for_each(
+        std::execution::par,
+        workIndices.begin(),
+        workIndices.end(),
+        [&](uint32_t i) {
+            if (deviceIndex.isDeletedRecord(i)) {
+                return;
+            }
+            const std::string_view name =
+                deviceIndex.lowercaseRecordName(deviceIndex.fileRecords[i], i);
+            if (name.size() < 2) {
+                return;
+            }
+            std::size_t writePos = startOffsets[i];
+            for (std::size_t j = 0; j <= name.size() - 2; ++j) {
+                rebuiltIndex[writePos++] = {makeBigram(name, j), i};
+            }
         }
+    );
 
-        appendBigramsForRecord(deviceIndex, recordIdx, rebuiltIndex);
-    }
-
-    static constexpr std::size_t ParallelSortThreshold = 500;
+    static constexpr std::size_t ParallelSortThreshold = 16'384;
 
     if (rebuiltIndex.size() >= ParallelSortThreshold) {
         std::sort(
@@ -6784,7 +6876,9 @@ void IndexController::rebuildBigramIndexAfterLiveUpdates(DeviceIndex& deviceInde
         deviceIndex.bigramPostings
     );
 
-    deviceIndex.liveDeltaBigramFlatIndex.clear();
+    std::vector<BigramEntry>{}.swap(deviceIndex.liveDeltaBigramFlatIndex);
+    std::vector<BigramEntry>{}.swap(deviceIndex.liveDeltaBigramRecent);
+    deviceIndex.sortedLiveDeltaBigramRecentCount = 0;
 
 #ifdef KERYTHING_ENABLE_LOGGING
     std::cerr << "Finished rebuilding compact bigram index after live updates"
@@ -6797,69 +6891,96 @@ void IndexController::rebuildBigramIndexAfterLiveUpdates(DeviceIndex& deviceInde
 
 void IndexController::sortLiveUpdateTrigramIndex(DeviceIndex& deviceIndex)
 {
-    if (deviceIndex.liveDeltaFlatIndex.size() < 2) {
-        return;
-    }
+    auto entryEqual = [](const TrigramEntry& a, const TrigramEntry& b) {
+        return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
+    };
 
-    static constexpr std::size_t ParallelSortThreshold = 500;
-
-    if (deviceIndex.liveDeltaFlatIndex.size() >= ParallelSortThreshold) {
-        std::sort(
-            std::execution::par,
-            deviceIndex.liveDeltaFlatIndex.begin(),
-            deviceIndex.liveDeltaFlatIndex.end()
-        );
-    } else {
-        std::sort(
-            deviceIndex.liveDeltaFlatIndex.begin(),
-            deviceIndex.liveDeltaFlatIndex.end()
-        );
-    }
-
-    auto last = std::unique(
-        deviceIndex.liveDeltaFlatIndex.begin(),
-        deviceIndex.liveDeltaFlatIndex.end(),
-        [](const auto& a, const auto& b) {
-            return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
-        }
+    DeviceIndex::mergeSortedPrefixWithUnsortedTail(
+        deviceIndex.liveDeltaTrigramRecent,
+        deviceIndex.sortedLiveDeltaTrigramRecentCount,
+        entryEqual
     );
 
-    deviceIndex.liveDeltaFlatIndex.erase(last, deviceIndex.liveDeltaFlatIndex.end());
+    static constexpr std::size_t StagingFlushThreshold = 4096;
+    if (deviceIndex.liveDeltaTrigramRecent.size() >= StagingFlushThreshold) {
+        const std::size_t oldMainSize = deviceIndex.liveDeltaFlatIndex.size();
+        DeviceIndex::reserveWithGeometricGrowth(
+            deviceIndex.liveDeltaFlatIndex,
+            oldMainSize + deviceIndex.liveDeltaTrigramRecent.size(),
+            4096
+        );
+        deviceIndex.liveDeltaFlatIndex.insert(
+            deviceIndex.liveDeltaFlatIndex.end(),
+            deviceIndex.liveDeltaTrigramRecent.begin(),
+            deviceIndex.liveDeltaTrigramRecent.end()
+        );
+        if (oldMainSize > 0) {
+            const auto mid = deviceIndex.liveDeltaFlatIndex.begin() +
+                static_cast<std::ptrdiff_t>(oldMainSize);
+            std::inplace_merge(
+                deviceIndex.liveDeltaFlatIndex.begin(),
+                mid,
+                deviceIndex.liveDeltaFlatIndex.end()
+            );
+            deviceIndex.liveDeltaFlatIndex.erase(
+                std::unique(
+                    deviceIndex.liveDeltaFlatIndex.begin(),
+                    deviceIndex.liveDeltaFlatIndex.end(),
+                    entryEqual
+                ),
+                deviceIndex.liveDeltaFlatIndex.end()
+            );
+        }
+        deviceIndex.liveDeltaTrigramRecent.clear();
+        deviceIndex.sortedLiveDeltaTrigramRecentCount = 0;
+    }
 }
 
 void IndexController::sortLiveUpdateBigramIndex(DeviceIndex& deviceIndex)
 {
-    if (deviceIndex.liveDeltaBigramFlatIndex.size() < 2) {
-        return;
-    }
+    auto entryEqual = [](const BigramEntry& a, const BigramEntry& b) {
+        return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
+    };
 
-    static constexpr std::size_t ParallelSortThreshold = 500;
+    DeviceIndex::mergeSortedPrefixWithUnsortedTail(
+        deviceIndex.liveDeltaBigramRecent,
+        deviceIndex.sortedLiveDeltaBigramRecentCount,
+        entryEqual
+    );
 
-    if (deviceIndex.liveDeltaBigramFlatIndex.size() >= ParallelSortThreshold) {
-        std::sort(
-            std::execution::par,
-            deviceIndex.liveDeltaBigramFlatIndex.begin(),
-            deviceIndex.liveDeltaBigramFlatIndex.end()
+    static constexpr std::size_t StagingFlushThreshold = 4096;
+    if (deviceIndex.liveDeltaBigramRecent.size() >= StagingFlushThreshold) {
+        const std::size_t oldMainSize = deviceIndex.liveDeltaBigramFlatIndex.size();
+        DeviceIndex::reserveWithGeometricGrowth(
+            deviceIndex.liveDeltaBigramFlatIndex,
+            oldMainSize + deviceIndex.liveDeltaBigramRecent.size(),
+            4096
         );
-    } else {
-        std::sort(
-            deviceIndex.liveDeltaBigramFlatIndex.begin(),
-            deviceIndex.liveDeltaBigramFlatIndex.end()
+        deviceIndex.liveDeltaBigramFlatIndex.insert(
+            deviceIndex.liveDeltaBigramFlatIndex.end(),
+            deviceIndex.liveDeltaBigramRecent.begin(),
+            deviceIndex.liveDeltaBigramRecent.end()
         );
-    }
-
-    auto last = std::unique(
-        deviceIndex.liveDeltaBigramFlatIndex.begin(),
-        deviceIndex.liveDeltaBigramFlatIndex.end(),
-        [](const auto& a, const auto& b) {
-            return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
+        if (oldMainSize > 0) {
+            const auto mid = deviceIndex.liveDeltaBigramFlatIndex.begin() +
+                static_cast<std::ptrdiff_t>(oldMainSize);
+            std::inplace_merge(
+                deviceIndex.liveDeltaBigramFlatIndex.begin(),
+                mid,
+                deviceIndex.liveDeltaBigramFlatIndex.end()
+            );
+            deviceIndex.liveDeltaBigramFlatIndex.erase(
+                std::unique(
+                    deviceIndex.liveDeltaBigramFlatIndex.begin(),
+                    deviceIndex.liveDeltaBigramFlatIndex.end(),
+                    entryEqual
+                ),
+                deviceIndex.liveDeltaBigramFlatIndex.end()
+            );
         }
-    );
-
-    deviceIndex.liveDeltaBigramFlatIndex.erase(
-        last,
-        deviceIndex.liveDeltaBigramFlatIndex.end()
-    );
+        deviceIndex.liveDeltaBigramRecent.clear();
+        deviceIndex.sortedLiveDeltaBigramRecentCount = 0;
+    }
 }
 
 void IndexController::addRecordToExtensionIndexIfApplicable(
@@ -6918,51 +7039,88 @@ void IndexController::rebuildExtensionIndexAfterLiveUpdates(DeviceIndex& deviceI
 
 void IndexController::sortLiveDirectoryFsIndexRecordRefs(DeviceIndex& deviceIndex)
 {
-    if (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
-        if (deviceIndex.liveDirectoryFsIndexRecordRefs32.size() < 2) {
-            return;
-        }
-
-        DeviceIndex::sortAndDeduplicateFsIndexRecordRefs(
-            deviceIndex.liveDirectoryFsIndexRecordRefs32
+    if (deviceIndex.hasFileRecordNamespaces()) {
+        DeviceIndex::mergeSortedPrefixWithUnsortedTail(
+            deviceIndex.liveNamespacedDirectoryFsIndexRecordRefs,
+            deviceIndex.sortedLiveNamespacedDirectoryFsIndexRefCount,
+            [](const DeviceIndex::NamespacedFsIndexRecordRef& lhs,
+               const DeviceIndex::NamespacedFsIndexRecordRef& rhs) {
+                return lhs.fsNamespace == rhs.fsNamespace &&
+                       lhs.fsIndex == rhs.fsIndex &&
+                       lhs.recordIdx == rhs.recordIdx;
+            }
         );
         return;
     }
 
-    if (deviceIndex.liveDirectoryFsIndexRecordRefs64.size() < 2) {
+    if (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
+        DeviceIndex::mergeSortedPrefixWithUnsortedTail(
+            deviceIndex.liveDirectoryFsIndexRecordRefs32,
+            deviceIndex.sortedLiveDirectoryFsIndexRefCount,
+            [](const DeviceIndex::FsIndexRecordRef32& lhs,
+               const DeviceIndex::FsIndexRecordRef32& rhs) {
+                return lhs.fsIndex == rhs.fsIndex &&
+                       lhs.recordIdx == rhs.recordIdx;
+            }
+        );
         return;
     }
 
-    DeviceIndex::sortAndDeduplicateFsIndexRecordRefs(
-        deviceIndex.liveDirectoryFsIndexRecordRefs64
+    DeviceIndex::mergeSortedPrefixWithUnsortedTail(
+        deviceIndex.liveDirectoryFsIndexRecordRefs64,
+        deviceIndex.sortedLiveDirectoryFsIndexRefCount,
+        [](const DeviceIndex::FsIndexRecordRef64& lhs,
+           const DeviceIndex::FsIndexRecordRef64& rhs) {
+            return lhs.fsIndex == rhs.fsIndex &&
+                   lhs.recordIdx == rhs.recordIdx;
+        }
     );
 }
 
 void IndexController::sortLiveFsIndexRecordRefs(DeviceIndex& deviceIndex)
 {
-    if (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
-        if (deviceIndex.liveFsIndexRecordRefs32.size() < 2) {
-            return;
-        }
-
-        DeviceIndex::sortAndDeduplicateFsIndexRecordRefs(
-            deviceIndex.liveFsIndexRecordRefs32
+    if (deviceIndex.hasFileRecordNamespaces()) {
+        DeviceIndex::mergeSortedPrefixWithUnsortedTail(
+            deviceIndex.liveNamespacedFsIndexRecordRefs,
+            deviceIndex.sortedLiveNamespacedFsIndexRefCount,
+            [](const DeviceIndex::NamespacedFsIndexRecordRef& lhs,
+               const DeviceIndex::NamespacedFsIndexRecordRef& rhs) {
+                return lhs.fsNamespace == rhs.fsNamespace &&
+                       lhs.fsIndex == rhs.fsIndex &&
+                       lhs.recordIdx == rhs.recordIdx;
+            }
         );
         return;
     }
 
-    if (deviceIndex.liveFsIndexRecordRefs64.size() < 2) {
+    if (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
+        DeviceIndex::mergeSortedPrefixWithUnsortedTail(
+            deviceIndex.liveFsIndexRecordRefs32,
+            deviceIndex.sortedLiveFsIndexRefCount,
+            [](const DeviceIndex::FsIndexRecordRef32& lhs,
+               const DeviceIndex::FsIndexRecordRef32& rhs) {
+                return lhs.fsIndex == rhs.fsIndex &&
+                       lhs.recordIdx == rhs.recordIdx;
+            }
+        );
         return;
     }
 
-    DeviceIndex::sortAndDeduplicateFsIndexRecordRefs(
-        deviceIndex.liveFsIndexRecordRefs64
+    DeviceIndex::mergeSortedPrefixWithUnsortedTail(
+        deviceIndex.liveFsIndexRecordRefs64,
+        deviceIndex.sortedLiveFsIndexRefCount,
+        [](const DeviceIndex::FsIndexRecordRef64& lhs,
+           const DeviceIndex::FsIndexRecordRef64& rhs) {
+            return lhs.fsIndex == rhs.fsIndex &&
+                   lhs.recordIdx == rhs.recordIdx;
+        }
     );
 }
 
 bool IndexController::shouldRebuildFsIndexAfterLiveUpdates(const DeviceIndex& deviceIndex)
 {
-    const std::size_t liveRefCount = deviceIndex.fsIndexLiveRefCount();
+    const std::size_t liveRefCount =
+        std::max(deviceIndex.fsIndexLiveRefCount(), deviceIndex.fsIndexLiveDeltaEntries);
 
     if (liveRefCount == 0) {
         return false;
@@ -7118,7 +7276,21 @@ bool IndexController::appendRecordFromLiveUpdateOperation(
 
     deviceIndex.addLiveParentRecordRef(record.parentRecordIdx, recordIdx);
 
-    if (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
+    if (useNamespaces) {
+        deviceIndex.liveNamespacedFsIndexRecordRefs.push_back({
+            operation.fsNamespace,
+            operation.inode,
+            recordIdx
+        });
+
+        if ((record.flags & FileRecord_IsDir) != 0) {
+            deviceIndex.liveNamespacedDirectoryFsIndexRecordRefs.push_back({
+                operation.fsNamespace,
+                operation.inode,
+                recordIdx
+            });
+        }
+    } else if (deviceIndex.fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
         deviceIndex.liveFsIndexRecordRefs32.push_back({
             static_cast<uint32_t>(record.fsIndex),
             recordIdx
@@ -7144,24 +7316,10 @@ bool IndexController::appendRecordFromLiveUpdateOperation(
         }
     }
 
-    if (useNamespaces) {
-        deviceIndex.namespacedFsIndexRecordRefs.push_back({
-            operation.fsNamespace,
-            operation.inode,
-            recordIdx
-        });
+    ++deviceIndex.fsIndexLiveDeltaEntries;
 
-        if ((record.flags & FileRecord_IsDir) != 0) {
-            deviceIndex.namespacedDirectoryFsIndexRecordRefs.push_back({
-                operation.fsNamespace,
-                operation.inode,
-                recordIdx
-            });
-        }
-    }
-
-    appendTrigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaFlatIndex);
-    appendBigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaBigramFlatIndex);
+    appendTrigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaTrigramRecent);
+    appendBigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaBigramRecent);
     addRecordToExtensionIndexIfApplicable(deviceIndex, recordIdx);
 
     const qint64 elapsedMs = elapsedMsSince(appendStart);
@@ -7613,8 +7771,8 @@ bool IndexController::updateRecordIdentityFromLiveUpdateOperation(
 
     updateFileRecordMetadataFromLiveUpdateOperation(record, operation);
     deviceIndex.addLiveParentRecordRef(record.parentRecordIdx, recordIdx);
-    appendTrigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaFlatIndex);
-    appendBigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaBigramFlatIndex);
+    appendTrigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaTrigramRecent);
+    appendBigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaBigramRecent);
     addRecordToExtensionIndexIfApplicable(deviceIndex, recordIdx);
 
     return true;
@@ -7723,6 +7881,8 @@ IndexController::UpsertApplyResult IndexController::applyUpsertOperation(
                 static_cast<std::size_t>(deletedCount);
             deviceIndex.childRecordIndexLiveDeltaEntries +=
                 static_cast<std::size_t>(deletedCount);
+            deviceIndex.fsIndexLiveDeltaEntries +=
+                static_cast<std::size_t>(deletedCount);
         }
 
         if (!appendRecordFromLiveUpdateOperation(deviceIndex, operation)) {
@@ -7732,9 +7892,7 @@ IndexController::UpsertApplyResult IndexController::applyUpsertOperation(
 
         logSlowUpsert("replaced-existing-path");
 
-        return deletedDirectory
-            ? UpsertApplyResult::AppliedNeedsFsIndexRebuild
-            : UpsertApplyResult::Applied;
+        return UpsertApplyResult::Applied;
     }
 
     /*
@@ -7791,9 +7949,7 @@ IndexController::UpsertApplyResult IndexController::applyUpsertOperation(
 
     logSlowUpsert("appended");
 
-    return useNamespaces
-        ? UpsertApplyResult::AppliedNeedsFsIndexRebuild
-        : UpsertApplyResult::Applied;
+    return UpsertApplyResult::Applied;
 }
 
 IndexController::ParsedSearchQuery IndexController::parseSearchQuery(

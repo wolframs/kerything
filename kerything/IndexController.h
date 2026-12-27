@@ -467,6 +467,23 @@ public:
         std::vector<NamespacedFsIndexRecordRef> namespacedDirectoryFsIndexRecordRefs;
         std::vector<NamespacedFsIndexRecordRef> namespacedFsIndexRecordRefs;
 
+        // Namespace-aware refs added by live updates after the last full rebuild.
+        std::vector<NamespacedFsIndexRecordRef> liveNamespacedDirectoryFsIndexRecordRefs;
+        std::vector<NamespacedFsIndexRecordRef> liveNamespacedFsIndexRecordRefs;
+
+        // Sorted prefix boundaries for live fs-index delta vectors. Entries at
+        // [0, sorted*) are sorted and deduplicated; entries appended mid-batch
+        // sit at [sorted*, size()) until merged at the end of the batch.
+        std::size_t sortedLiveFsIndexRefCount = 0;
+        std::size_t sortedLiveDirectoryFsIndexRefCount = 0;
+        std::size_t sortedLiveNamespacedFsIndexRefCount = 0;
+        std::size_t sortedLiveNamespacedDirectoryFsIndexRefCount = 0;
+
+        // Number of live-update fs-index changes (appends and tombstoned records)
+        // since the last full rebuild. Drives periodic compaction without
+        // rebuilding all N inode refs on every directory delete.
+        std::size_t fsIndexLiveDeltaEntries = 0;
+
         /*
          * Parent-record -> child-record index used for fast recursive subtree
          * deletion. The full-scan portion is stored in CSR form:
@@ -520,12 +537,18 @@ public:
 
         // Trigrams added by live updates after the last full scan.
         //
-        // Keeping these separate avoids re-sorting the full trigram index for
-        // every create/rename event on busy filesystems.
+        // liveDeltaTrigramRecent acts as a small L1-sized sorted staging tier
+        // (flushed into liveDeltaFlatIndex every few thousand entries) so small
+        // live-update batches stay O(k log k) instead of merging or re-sorting
+        // the full live delta on every batch.
         std::vector<TrigramEntry> liveDeltaFlatIndex;
+        std::vector<TrigramEntry> liveDeltaTrigramRecent;
+        std::size_t sortedLiveDeltaTrigramRecentCount = 0;
 
         // Bigrams added by live updates after the last full scan.
         std::vector<BigramEntry> liveDeltaBigramFlatIndex;
+        std::vector<BigramEntry> liveDeltaBigramRecent;
+        std::size_t sortedLiveDeltaBigramRecentCount = 0;
 
         // Lowercase final extension -> record indices.
         //
@@ -914,6 +937,45 @@ public:
             return fsIndex <= MaxUInt32FsIndex;
         }
 
+        template <typename T, typename Equal>
+        static void mergeSortedPrefixWithUnsortedTail(
+            std::vector<T>& entries,
+            std::size_t& sortedCount,
+            Equal equal
+        ) {
+            if (sortedCount > entries.size()) {
+                sortedCount = 0;
+            }
+
+            if (sortedCount >= entries.size()) {
+                return;
+            }
+
+            const auto tailBegin =
+                entries.begin() + static_cast<std::ptrdiff_t>(sortedCount);
+
+            std::sort(tailBegin, entries.end());
+
+            entries.erase(
+                std::unique(tailBegin, entries.end(), equal),
+                entries.end()
+            );
+
+            if (sortedCount > 0 && sortedCount < entries.size()) {
+                const auto mergeMid =
+                    entries.begin() + static_cast<std::ptrdiff_t>(sortedCount);
+
+                std::inplace_merge(entries.begin(), mergeMid, entries.end());
+
+                entries.erase(
+                    std::unique(entries.begin(), entries.end(), equal),
+                    entries.end()
+                );
+            }
+
+            sortedCount = entries.size();
+        }
+
         template <typename Ref>
         static void sortAndDeduplicateFsIndexRecordRefs(
             std::vector<Ref>& refs
@@ -967,6 +1029,14 @@ public:
 
             namespacedDirectoryFsIndexRecordRefs.clear();
             namespacedFsIndexRecordRefs.clear();
+            liveNamespacedDirectoryFsIndexRecordRefs.clear();
+            liveNamespacedFsIndexRecordRefs.clear();
+
+            sortedLiveFsIndexRefCount = 0;
+            sortedLiveDirectoryFsIndexRefCount = 0;
+            sortedLiveNamespacedFsIndexRefCount = 0;
+            sortedLiveNamespacedDirectoryFsIndexRefCount = 0;
+            fsIndexLiveDeltaEntries = 0;
 
             fsIndexLookupScratch.clear();
         }
@@ -1068,23 +1138,14 @@ public:
 
         void sortAndDeduplicateLiveParentRecordRefs()
         {
-            if (liveParentRecordRefs.size() >= 2) {
-                std::sort(liveParentRecordRefs.begin(), liveParentRecordRefs.end());
-
-                liveParentRecordRefs.erase(
-                    std::unique(
-                        liveParentRecordRefs.begin(),
-                        liveParentRecordRefs.end(),
-                        [](const ParentRecordRef& lhs, const ParentRecordRef& rhs) {
-                            return lhs.parentRecordIdx == rhs.parentRecordIdx &&
-                                   lhs.recordIdx == rhs.recordIdx;
-                        }
-                    ),
-                    liveParentRecordRefs.end()
-                );
-            }
-
-            sortedLiveParentRecordRefCount = liveParentRecordRefs.size();
+            mergeSortedPrefixWithUnsortedTail(
+                liveParentRecordRefs,
+                sortedLiveParentRecordRefCount,
+                [](const ParentRecordRef& lhs, const ParentRecordRef& rhs) {
+                    return lhs.parentRecordIdx == rhs.parentRecordIdx &&
+                           lhs.recordIdx == rhs.recordIdx;
+                }
+            );
         }
 
         template <typename Fn>
@@ -1375,6 +1436,7 @@ public:
         template <typename Ref>
         [[nodiscard]] std::optional<uint32_t> liveDirectoryRecordIdxForFsIndexInRefs(
             const std::vector<Ref>& refs,
+            std::size_t sortedCount,
             uint64_t fsIndex
         ) const {
             if constexpr (std::is_same_v<Ref, FsIndexRecordRef32>) {
@@ -1383,26 +1445,54 @@ public:
                 }
             }
 
-            for (const Ref& ref : refs) {
-                if (static_cast<uint64_t>(ref.fsIndex) != fsIndex) {
-                    continue;
+            auto validDirectoryRecord = [this](uint32_t recordIdx) -> std::optional<uint32_t> {
+                if (recordIdx >= fileRecords.size() || isDeletedRecord(recordIdx)) {
+                    return std::nullopt;
                 }
 
-                if (ref.recordIdx >= fileRecords.size()) {
-                    continue;
-                }
-
-                if (isDeletedRecord(ref.recordIdx)) {
-                    continue;
-                }
-
-                const FileRecord& record = fileRecords[ref.recordIdx];
-
+                const FileRecord& record = fileRecords[recordIdx];
                 if ((record.flags & FileRecord_IsDir) == 0) {
+                    return std::nullopt;
+                }
+
+                return recordIdx;
+            };
+
+            const std::size_t clampedSorted = std::min(sortedCount, refs.size());
+            const auto sortedEnd = refs.begin() + static_cast<std::ptrdiff_t>(clampedSorted);
+
+            if (clampedSorted > 0) {
+                const auto searchKey = Ref{
+                    static_cast<decltype(Ref::fsIndex)>(fsIndex),
+                    0
+                };
+
+                const auto range = std::equal_range(
+                    refs.begin(),
+                    sortedEnd,
+                    searchKey,
+                    [](const Ref& lhs, const Ref& rhs) {
+                        return lhs.fsIndex < rhs.fsIndex;
+                    }
+                );
+
+                for (auto it = range.first; it != range.second; ++it) {
+                    if (const std::optional<uint32_t> recordIdx =
+                            validDirectoryRecord(it->recordIdx)) {
+                        return recordIdx;
+                    }
+                }
+            }
+
+            for (auto it = sortedEnd; it != refs.end(); ++it) {
+                if (static_cast<uint64_t>(it->fsIndex) != fsIndex) {
                     continue;
                 }
 
-                return ref.recordIdx;
+                if (const std::optional<uint32_t> recordIdx =
+                        validDirectoryRecord(it->recordIdx)) {
+                    return recordIdx;
+                }
             }
 
             return std::nullopt;
@@ -1422,6 +1512,7 @@ public:
 
                 return liveDirectoryRecordIdxForFsIndexInRefs(
                     liveDirectoryFsIndexRecordRefs32,
+                    sortedLiveDirectoryFsIndexRefCount,
                     fsIndex
                 );
             }
@@ -1436,6 +1527,7 @@ public:
 
             return liveDirectoryRecordIdxForFsIndexInRefs(
                 liveDirectoryFsIndexRecordRefs64,
+                sortedLiveDirectoryFsIndexRefCount,
                 fsIndex
             );
         }
@@ -1445,32 +1537,56 @@ public:
             const std::vector<Ref>& refs,
             uint64_t fsIndex
         ) const {
+            appendLiveFsIndexRefsForLookup(refs, refs.size(), fsIndex);
+        }
+
+        template <typename Ref>
+        void appendLiveFsIndexRefsForLookup(
+            const std::vector<Ref>& refs,
+            std::size_t sortedCount,
+            uint64_t fsIndex
+        ) const {
             if constexpr (std::is_same_v<Ref, FsIndexRecordRef32>) {
                 if (!fsIndexFitsUInt32(fsIndex)) {
                     return;
                 }
             }
 
-            const auto searchKey = Ref{
-                static_cast<decltype(Ref::fsIndex)>(fsIndex),
-                0
-            };
+            const std::size_t clampedSorted = std::min(sortedCount, refs.size());
+            const auto sortedEnd = refs.begin() + static_cast<std::ptrdiff_t>(clampedSorted);
 
-            const auto range = std::equal_range(
-                refs.begin(),
-                refs.end(),
-                searchKey,
-                [](const Ref& lhs, const Ref& rhs) {
-                    return lhs.fsIndex < rhs.fsIndex;
+            if (clampedSorted > 0) {
+                const auto searchKey = Ref{
+                    static_cast<decltype(Ref::fsIndex)>(fsIndex),
+                    0
+                };
+
+                const auto range = std::equal_range(
+                    refs.begin(),
+                    sortedEnd,
+                    searchKey,
+                    [](const Ref& lhs, const Ref& rhs) {
+                        return lhs.fsIndex < rhs.fsIndex;
+                    }
+                );
+
+                for (auto it = range.first; it != range.second; ++it) {
+                    if (it->recordIdx >= fileRecords.size() ||
+                        isDeletedRecord(it->recordIdx)) {
+                        continue;
+                    }
+
+                    fsIndexLookupScratch.push_back(it->recordIdx);
                 }
-            );
+            }
 
-            for (auto it = range.first; it != range.second; ++it) {
-                if (it->recordIdx >= fileRecords.size()) {
+            for (auto it = sortedEnd; it != refs.end(); ++it) {
+                if (static_cast<uint64_t>(it->fsIndex) != fsIndex) {
                     continue;
                 }
 
-                if (isDeletedRecord(it->recordIdx)) {
+                if (it->recordIdx >= fileRecords.size() ||
+                    isDeletedRecord(it->recordIdx)) {
                     continue;
                 }
 
@@ -1480,6 +1596,10 @@ public:
 
         [[nodiscard]] std::size_t fsIndexFullRefCount() const noexcept
         {
+            if (hasFileRecordNamespaces()) {
+                return namespacedFsIndexRecordRefs.size();
+            }
+
             return fsIndexRefStorage == FsIndexRefStorage::UInt32
                 ? fsIndexRecordRefs32.size()
                 : fsIndexRecordRefs64.size();
@@ -1487,6 +1607,10 @@ public:
 
         [[nodiscard]] std::size_t fsIndexLiveRefCount() const noexcept
         {
+            if (hasFileRecordNamespaces()) {
+                return liveNamespacedFsIndexRecordRefs.size();
+            }
+
             return fsIndexRefStorage == FsIndexRefStorage::UInt32
                 ? liveFsIndexRecordRefs32.size()
                 : liveFsIndexRecordRefs64.size();
@@ -1499,6 +1623,10 @@ public:
 
         [[nodiscard]] std::size_t directoryFsIndexFullRefCount() const noexcept
         {
+            if (hasFileRecordNamespaces()) {
+                return namespacedDirectoryFsIndexRecordRefs.size();
+            }
+
             return fsIndexRefStorage == FsIndexRefStorage::UInt32
                 ? directoryFsIndexRecordRefs32.size()
                 : directoryFsIndexRecordRefs64.size();
@@ -1506,47 +1634,99 @@ public:
 
         [[nodiscard]] std::size_t directoryFsIndexLiveRefCount() const noexcept
         {
+            if (hasFileRecordNamespaces()) {
+                return liveNamespacedDirectoryFsIndexRecordRefs.size();
+            }
+
             return fsIndexRefStorage == FsIndexRefStorage::UInt32
                 ? liveDirectoryFsIndexRecordRefs32.size()
                 : liveDirectoryFsIndexRecordRefs64.size();
+        }
+
+        [[nodiscard]] std::optional<uint32_t> recordIdxForNamespacedFsIndexInRefs(
+            const std::vector<NamespacedFsIndexRecordRef>& refs,
+            std::size_t sortedCount,
+            uint64_t fsNamespace,
+            uint64_t fsIndex,
+            bool requireDirectory
+        ) const {
+            auto validRecord = [this, requireDirectory](uint32_t recordIdx) -> std::optional<uint32_t> {
+                if (recordIdx >= fileRecords.size() || isDeletedRecord(recordIdx)) {
+                    return std::nullopt;
+                }
+
+                if (requireDirectory && (fileRecords[recordIdx].flags & FileRecord_IsDir) == 0) {
+                    return std::nullopt;
+                }
+
+                return recordIdx;
+            };
+
+            const std::size_t clampedSorted = std::min(sortedCount, refs.size());
+            const auto sortedEnd = refs.begin() + static_cast<std::ptrdiff_t>(clampedSorted);
+
+            if (clampedSorted > 0) {
+                const auto searchKey = NamespacedFsIndexRecordRef{
+                    fsNamespace,
+                    fsIndex,
+                    0
+                };
+
+                const auto range = std::equal_range(
+                    refs.begin(),
+                    sortedEnd,
+                    searchKey,
+                    [](const NamespacedFsIndexRecordRef& lhs, const NamespacedFsIndexRecordRef& rhs) {
+                        if (lhs.fsNamespace != rhs.fsNamespace) {
+                            return lhs.fsNamespace < rhs.fsNamespace;
+                        }
+
+                        return lhs.fsIndex < rhs.fsIndex;
+                    }
+                );
+
+                for (auto it = range.first; it != range.second; ++it) {
+                    if (const std::optional<uint32_t> recordIdx = validRecord(it->recordIdx)) {
+                        return recordIdx;
+                    }
+                }
+            }
+
+            for (auto it = sortedEnd; it != refs.end(); ++it) {
+                if (it->fsNamespace != fsNamespace || it->fsIndex != fsIndex) {
+                    continue;
+                }
+
+                if (const std::optional<uint32_t> recordIdx = validRecord(it->recordIdx)) {
+                    return recordIdx;
+                }
+            }
+
+            return std::nullopt;
         }
 
         [[nodiscard]] std::optional<uint32_t> recordIdxForNamespacedFsIndex(
             uint64_t fsNamespace,
             uint64_t fsIndex
         ) const {
-            const auto searchKey = NamespacedFsIndexRecordRef{
-                fsNamespace,
-                fsIndex,
-                0
-            };
-
-            const auto range = std::equal_range(
-                namespacedFsIndexRecordRefs.begin(),
-                namespacedFsIndexRecordRefs.end(),
-                searchKey,
-                [](const NamespacedFsIndexRecordRef& lhs, const NamespacedFsIndexRecordRef& rhs) {
-                    if (lhs.fsNamespace != rhs.fsNamespace) {
-                        return lhs.fsNamespace < rhs.fsNamespace;
-                    }
-
-                    return lhs.fsIndex < rhs.fsIndex;
-                }
-            );
-
-            for (auto it = range.first; it != range.second; ++it) {
-                if (it->recordIdx >= fileRecords.size()) {
-                    continue;
-                }
-
-                if (isDeletedRecord(it->recordIdx)) {
-                    continue;
-                }
-
-                return it->recordIdx;
+            if (const std::optional<uint32_t> recordIdx =
+                    recordIdxForNamespacedFsIndexInRefs(
+                        namespacedFsIndexRecordRefs,
+                        namespacedFsIndexRecordRefs.size(),
+                        fsNamespace,
+                        fsIndex,
+                        false
+                    )) {
+                return recordIdx;
             }
 
-            return std::nullopt;
+            return recordIdxForNamespacedFsIndexInRefs(
+                liveNamespacedFsIndexRecordRefs,
+                sortedLiveNamespacedFsIndexRefCount,
+                fsNamespace,
+                fsIndex,
+                false
+            );
         }
 
         [[nodiscard]] std::optional<uint32_t> findLiveEntryRecordByNamespacedParentAndName(
@@ -1573,39 +1753,24 @@ public:
             uint64_t fsNamespace,
             uint64_t fsIndex
         ) const {
-            const auto searchKey = NamespacedFsIndexRecordRef{
-                fsNamespace,
-                fsIndex,
-                0
-            };
-
-            const auto it = std::lower_bound(
-                namespacedDirectoryFsIndexRecordRefs.begin(),
-                namespacedDirectoryFsIndexRecordRefs.end(),
-                searchKey,
-                [](const NamespacedFsIndexRecordRef& lhs, const NamespacedFsIndexRecordRef& rhs) {
-                    if (lhs.fsNamespace != rhs.fsNamespace) {
-                        return lhs.fsNamespace < rhs.fsNamespace;
-                    }
-
-                    return lhs.fsIndex < rhs.fsIndex;
-                }
-            );
-
-            if (it == namespacedDirectoryFsIndexRecordRefs.end() ||
-                it->fsNamespace != fsNamespace ||
-                it->fsIndex != fsIndex ||
-                it->recordIdx >= fileRecords.size() ||
-                isDeletedRecord(it->recordIdx)) {
-                return std::nullopt;
-                }
-
-            const FileRecord& record = fileRecords[it->recordIdx];
-            if ((record.flags & FileRecord_IsDir) == 0) {
-                return std::nullopt;
+            if (const std::optional<uint32_t> recordIdx =
+                    recordIdxForNamespacedFsIndexInRefs(
+                        namespacedDirectoryFsIndexRecordRefs,
+                        namespacedDirectoryFsIndexRecordRefs.size(),
+                        fsNamespace,
+                        fsIndex,
+                        true
+                    )) {
+                return recordIdx;
             }
 
-            return it->recordIdx;
+            return recordIdxForNamespacedFsIndexInRefs(
+                liveNamespacedDirectoryFsIndexRecordRefs,
+                sortedLiveNamespacedDirectoryFsIndexRefCount,
+                fsNamespace,
+                fsIndex,
+                true
+            );
         }
 
         void rebuildFsIndexMaps() {
@@ -1713,6 +1878,11 @@ public:
         {
             namespacedDirectoryFsIndexRecordRefs.clear();
             namespacedFsIndexRecordRefs.clear();
+            liveNamespacedDirectoryFsIndexRecordRefs.clear();
+            liveNamespacedFsIndexRecordRefs.clear();
+            sortedLiveNamespacedFsIndexRefCount = 0;
+            sortedLiveNamespacedDirectoryFsIndexRefCount = 0;
+            fsIndexLiveDeltaEntries = 0;
 
             if (!hasFileRecordNamespaces()) {
                 return;
@@ -1775,6 +1945,8 @@ public:
 
             namespacedFsIndexRecordRefs.shrink_to_fit();
             namespacedDirectoryFsIndexRecordRefs.shrink_to_fit();
+            liveNamespacedFsIndexRecordRefs.shrink_to_fit();
+            liveNamespacedDirectoryFsIndexRecordRefs.shrink_to_fit();
         }
 
         /**
@@ -2018,6 +2190,8 @@ public:
 
             // Clear live delta trigram index.
             liveDeltaFlatIndex.clear();
+            liveDeltaTrigramRecent.clear();
+            sortedLiveDeltaTrigramRecentCount = 0;
 
             // 1. Calculate how many trigrams we'll have in total to avoid reallocations
             // (Roughly: sum of all filename lengths - 2)
@@ -2390,10 +2564,18 @@ public:
 
             if (fsIndexRefStorage == FsIndexRefStorage::UInt32) {
                 appendFsIndexRefsForLookup(fsIndexRecordRefs32, fsIndex);
-                appendFsIndexRefsForLookup(liveFsIndexRecordRefs32, fsIndex);
+                appendLiveFsIndexRefsForLookup(
+                    liveFsIndexRecordRefs32,
+                    sortedLiveFsIndexRefCount,
+                    fsIndex
+                );
             } else {
                 appendFsIndexRefsForLookup(fsIndexRecordRefs64, fsIndex);
-                appendFsIndexRefsForLookup(liveFsIndexRecordRefs64, fsIndex);
+                appendLiveFsIndexRefsForLookup(
+                    liveFsIndexRecordRefs64,
+                    sortedLiveFsIndexRefCount,
+                    fsIndex
+                );
             }
 
             if (fsIndexLookupScratch.empty()) {
@@ -2662,8 +2844,7 @@ private:
         MissingParent,
         NeedsRescan,
         Invalid,
-        NotUpsert,
-        AppliedNeedsFsIndexRebuild
+        NotUpsert
     };
 
     bool removeDeviceByIndexIdUnlocked(quint64 indexId);
