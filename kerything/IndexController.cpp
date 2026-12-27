@@ -3638,8 +3638,12 @@ void IndexController::appendDeviceFileRecordsByRequestId(const quint32 requestId
     // Get the count of how many file records were the index before appending
     const std::size_t fileRecordsCountBefore = deviceIndex.fileRecords.size();
 
-    // Reserve space for the new records
-    deviceIndex.fileRecords.reserve(fileRecordsCountBefore + records.size());
+    // Reserve space with geometric growth so multi-chunk scan ingestion stays amortized O(N).
+    DeviceIndex::reserveWithGeometricGrowth(
+        deviceIndex.fileRecords,
+        fileRecordsCountBefore + records.size(),
+        4096
+    );
 
     // Insert the new records into the device index.
     // Parent pointers are resolved once after the full scan has completed.
@@ -3677,8 +3681,10 @@ void IndexController::appendDeviceFileRecordNamespacesByRequestId(
 
     DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
 
-    deviceIndex.fileRecordNamespaces.reserve(
-        deviceIndex.fileRecordNamespaces.size() + namespaces.size()
+    DeviceIndex::reserveWithGeometricGrowth(
+        deviceIndex.fileRecordNamespaces,
+        deviceIndex.fileRecordNamespaces.size() + namespaces.size(),
+        4096
     );
 
     deviceIndex.fileRecordNamespaces.insert(
@@ -3724,8 +3730,12 @@ void IndexController::appendDeviceStringPoolByRequestId(const quint32 requestId,
               << " string pool characters to device devNode=" << deviceIndex.devNode.toStdString() << "\n";
 #endif
 
-    // Reserve space for the new records
-    deviceIndex.stringPool.reserve(deviceIndex.stringPool.size() + static_cast<size_t>(stringPool.size()));
+    // Reserve space with geometric growth so multi-chunk scan ingestion stays amortized O(N).
+    DeviceIndex::reserveWithGeometricGrowth(
+        deviceIndex.stringPool,
+        deviceIndex.stringPool.size() + static_cast<size_t>(stringPool.size()),
+        64 * 1024
+    );
 
     // Insert the new string pool data into the device index
     deviceIndex.stringPool.insert(deviceIndex.stringPool.end(), stringPool.begin(), stringPool.end());
@@ -4068,49 +4078,85 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
             }
         }
 
-        targetIndex->fileRecords.reserve(
-            targetIndex->fileRecords.size() + pendingUpserts.size()
+        static constexpr std::size_t MaxLiveCoreExtraBytes = 8 * 1024 * 1024;
+        static constexpr std::size_t MinLiveDeltaElements = 1024;
+
+        DeviceIndex::reserveWithGeometricGrowth(
+            targetIndex->fileRecords,
+            targetIndex->fileRecords.size() + pendingUpserts.size(),
+            1024,
+            MaxLiveCoreExtraBytes / sizeof(FileRecord)
         );
+
+        if (useNamespaces) {
+            DeviceIndex::reserveWithGeometricGrowth(
+                targetIndex->fileRecordNamespaces,
+                targetIndex->fileRecordNamespaces.size() + pendingUpserts.size(),
+                1024,
+                MaxLiveCoreExtraBytes / sizeof(FileRecordNamespace)
+            );
+        }
 
         targetIndex->reserveDeletedRecordBitsForRecordCount(
             targetIndex->fileRecords.size() + pendingUpserts.size()
         );
 
-        targetIndex->stringPool.reserve(
-            targetIndex->stringPool.size() + stringBytesToAppend
+        DeviceIndex::reserveWithGeometricGrowth(
+            targetIndex->stringPool,
+            targetIndex->stringPool.size() + stringBytesToAppend,
+            64 * 1024,
+            MaxLiveCoreExtraBytes
         );
 
-        targetIndex->lowercaseStringPool.reserve(
-            targetIndex->lowercaseStringPool.size() + lowercaseStringBytesToAppend
+        DeviceIndex::reserveWithGeometricGrowth(
+            targetIndex->lowercaseStringPool,
+            targetIndex->lowercaseStringPool.size() + lowercaseStringBytesToAppend,
+            32 * 1024,
+            MaxLiveCoreExtraBytes / 2
         );
 
-        targetIndex->lowercaseNameOffsetByRecord.reserve(
-            targetIndex->lowercaseNameOffsetByRecord.size() + pendingUpserts.size()
+        DeviceIndex::reserveWithGeometricGrowth(
+            targetIndex->lowercaseNameOffsetByRecord,
+            targetIndex->lowercaseNameOffsetByRecord.size() + pendingUpserts.size(),
+            1024,
+            MaxLiveCoreExtraBytes / sizeof(uint32_t)
         );
 
-        targetIndex->liveDeltaFlatIndex.reserve(
-            targetIndex->liveDeltaFlatIndex.size() + estimatedTrigramsToAppend
+        DeviceIndex::reserveWithGeometricGrowth(
+            targetIndex->liveDeltaFlatIndex,
+            targetIndex->liveDeltaFlatIndex.size() + estimatedTrigramsToAppend,
+            4096
         );
 
-        targetIndex->liveDeltaBigramFlatIndex.reserve(
-            targetIndex->liveDeltaBigramFlatIndex.size() + estimatedBigramsToAppend
+        DeviceIndex::reserveWithGeometricGrowth(
+            targetIndex->liveDeltaBigramFlatIndex,
+            targetIndex->liveDeltaBigramFlatIndex.size() + estimatedBigramsToAppend,
+            4096
         );
 
         if (targetIndex->fsIndexRefStorage == DeviceIndex::FsIndexRefStorage::UInt32) {
-            targetIndex->liveFsIndexRecordRefs32.reserve(
-                targetIndex->liveFsIndexRecordRefs32.size() + pendingUpserts.size()
+            DeviceIndex::reserveWithGeometricGrowth(
+                targetIndex->liveFsIndexRecordRefs32,
+                targetIndex->liveFsIndexRecordRefs32.size() + pendingUpserts.size(),
+                MinLiveDeltaElements
             );
 
-            targetIndex->liveDirectoryFsIndexRecordRefs32.reserve(
-                targetIndex->liveDirectoryFsIndexRecordRefs32.size() + estimatedDirectoriesToAppend
+            DeviceIndex::reserveWithGeometricGrowth(
+                targetIndex->liveDirectoryFsIndexRecordRefs32,
+                targetIndex->liveDirectoryFsIndexRecordRefs32.size() + estimatedDirectoriesToAppend,
+                256
             );
         } else {
-            targetIndex->liveFsIndexRecordRefs64.reserve(
-                targetIndex->liveFsIndexRecordRefs64.size() + pendingUpserts.size()
+            DeviceIndex::reserveWithGeometricGrowth(
+                targetIndex->liveFsIndexRecordRefs64,
+                targetIndex->liveFsIndexRecordRefs64.size() + pendingUpserts.size(),
+                MinLiveDeltaElements
             );
 
-            targetIndex->liveDirectoryFsIndexRecordRefs64.reserve(
-                targetIndex->liveDirectoryFsIndexRecordRefs64.size() + estimatedDirectoriesToAppend
+            DeviceIndex::reserveWithGeometricGrowth(
+                targetIndex->liveDirectoryFsIndexRecordRefs64,
+                targetIndex->liveDirectoryFsIndexRecordRefs64.size() + estimatedDirectoriesToAppend,
+                256
             );
         }
 
@@ -4747,7 +4793,13 @@ void IndexController::setReadyState(quint32 requestId, bool isReady) {
             deviceIndex.lastIndexedTime = QDateTime::currentSecsSinceEpoch();
             deviceIndex.lastUpdatedTime = deviceIndex.lastIndexedTime;
             deviceIndex.compactDeletedRecordBits();
-            deviceIndex.fileRecordNamespaces.shrink_to_fit();
+            DeviceIndex::compactVectorWithSlack(deviceIndex.fileRecords, 8192, 65536);
+            DeviceIndex::compactVectorWithSlack(deviceIndex.stringPool, 256 * 1024, 2 * 1024 * 1024);
+            if (deviceIndex.fileRecordNamespaces.empty()) {
+                deviceIndex.fileRecordNamespaces.shrink_to_fit();
+            } else {
+                DeviceIndex::compactVectorWithSlack(deviceIndex.fileRecordNamespaces, 8192, 65536);
+            }
             deviceIndex.namespacedDirectoryFsIndexRecordRefs.shrink_to_fit();
             deviceIndex.namespacedFsIndexRecordRefs.shrink_to_fit();
             shouldTrimAllocator = true;
@@ -6400,8 +6452,11 @@ uint32_t IndexController::appendSparseLowercaseName(
     const uint32_t lowercaseOffset =
         static_cast<uint32_t>(deviceIndex.lowercaseStringPool.size());
 
-    deviceIndex.lowercaseStringPool.reserve(
-        deviceIndex.lowercaseStringPool.size() + name.size()
+    DeviceIndex::reserveWithGeometricGrowth(
+        deviceIndex.lowercaseStringPool,
+        deviceIndex.lowercaseStringPool.size() + name.size(),
+        32 * 1024,
+        4 * 1024 * 1024
     );
 
     for (const unsigned char c : name) {
@@ -6459,7 +6514,11 @@ bool IndexController::appendTrigramsForRecord(
         return false;
     }
 
-    targetIndex.reserve(targetIndex.size() + uniqueTrigrams.size());
+    DeviceIndex::reserveWithGeometricGrowth(
+        targetIndex,
+        targetIndex.size() + uniqueTrigrams.size(),
+        4096
+    );
 
     for (const uint32_t trigram : uniqueTrigrams) {
         targetIndex.push_back({
@@ -6510,7 +6569,11 @@ bool IndexController::appendBigramsForRecord(
         return false;
     }
 
-    targetIndex.reserve(targetIndex.size() + uniqueBigrams.size());
+    DeviceIndex::reserveWithGeometricGrowth(
+        targetIndex,
+        targetIndex.size() + uniqueBigrams.size(),
+        4096
+    );
 
     for (const uint32_t bigram : uniqueBigrams) {
         targetIndex.push_back({

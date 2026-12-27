@@ -548,6 +548,61 @@ public:
         // have left stale references behind.
         std::size_t extensionIndexLiveDeltaEntries = 0;
 
+        template <typename Vector>
+        static void reserveWithGeometricGrowth(
+            Vector& vector,
+            std::size_t requiredSize,
+            std::size_t minExtraElements = 0,
+            std::size_t maxExtraElements = 0
+        ) {
+            if (requiredSize <= vector.capacity()) {
+                return;
+            }
+
+            const std::size_t currentCapacity = vector.capacity();
+            std::size_t extra = currentCapacity / 2;
+
+            if (extra < minExtraElements) {
+                extra = minExtraElements;
+            }
+
+            if (maxExtraElements > 0 && extra > maxExtraElements) {
+                extra = maxExtraElements;
+            }
+
+            const std::size_t grownCapacity =
+                currentCapacity <= std::numeric_limits<std::size_t>::max() - extra
+                    ? currentCapacity + extra
+                    : std::numeric_limits<std::size_t>::max();
+
+            vector.reserve(std::max(requiredSize, grownCapacity));
+        }
+
+        template <typename Vector>
+        static void compactVectorWithSlack(
+            Vector& vector,
+            std::size_t slackElements,
+            std::size_t minExcessElementsToTrim
+        ) {
+            const std::size_t targetCapacity =
+                vector.size() <= std::numeric_limits<std::size_t>::max() - slackElements
+                    ? vector.size() + slackElements
+                    : vector.size();
+
+            if (vector.capacity() <= targetCapacity ||
+                vector.capacity() - targetCapacity < minExcessElementsToTrim) {
+                return;
+            }
+
+            Vector compacted;
+            compacted.reserve(targetCapacity);
+            compacted.assign(
+                std::make_move_iterator(vector.begin()),
+                std::make_move_iterator(vector.end())
+            );
+            vector.swap(compacted);
+        }
+
         [[nodiscard]] static std::size_t deletedRecordWordCount(std::size_t recordCount) noexcept
         {
             return (recordCount + 63) / 64;
@@ -555,12 +610,21 @@ public:
 
         void resizeDeletedRecordBitsForRecordCount(std::size_t recordCount)
         {
-            deletedRecordBits.resize(deletedRecordWordCount(recordCount), 0);
+            const std::size_t requiredWords = deletedRecordWordCount(recordCount);
+            if (requiredWords > deletedRecordBits.capacity()) {
+                reserveWithGeometricGrowth(deletedRecordBits, requiredWords, 64, 4096);
+            }
+            deletedRecordBits.resize(requiredWords, 0);
         }
 
         void reserveDeletedRecordBitsForRecordCount(std::size_t recordCount)
         {
-            deletedRecordBits.reserve(deletedRecordWordCount(recordCount));
+            reserveWithGeometricGrowth(
+                deletedRecordBits,
+                deletedRecordWordCount(recordCount),
+                64,
+                4096
+            );
         }
 
         void compactDeletedRecordBits(std::size_t slackRecords = 4096)
