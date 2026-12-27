@@ -6,7 +6,6 @@
 
 #include "SocketFramer.h"
 
-#include <QHash>
 #include <QLocalSocket>
 #include <QObject>
 #include <QQueue>
@@ -81,15 +80,19 @@ private Q_SLOTS:
     void onConnected();
     void onDisconnected();
     void onReadyRead();
+    void onBytesWritten(qint64 bytes);
+    void drainIncomingData();
     void onError(QLocalSocket::LocalSocketError);
 
 private:
-    struct PendingRequest {
+    struct PendingWrite {
         QByteArray bytes;
-        quint32 requestId = 0;
+        qsizetype offset = 0;
     };
 
-    void flushOutgoingQueue();
+    bool enqueueFramedMessage(QByteArray frame);
+    bool flushOutgoingQueue();
+    void releaseScanScratchBuffers();
     void resetConnectionState();
     void setConnectedState(bool connected);
     void setReadyState(bool ready);
@@ -114,13 +117,15 @@ private:
     QLocalSocket socket_;
     SocketFramer framer_;
     QTimer reconnectTimer_;
+    QTimer drainTimer_;
     bool connected_ = false;
     bool ready_ = false;
     bool shuttingDown_ = false;
 
     quint32 nextRequestId_ = 1;
-    QHash<quint32, QString> pendingRequests_;
-    QQueue<PendingRequest> outgoingQueue_;
+    QQueue<PendingWrite> outgoingQueue_;
+    std::vector<FileRecord> fileRecordChunkScratch_;
+    std::vector<FileRecordNamespace> fileRecordNamespaceChunkScratch_;
 };
 
 #endif //KERYTHING_DAEMONCLIENT_H

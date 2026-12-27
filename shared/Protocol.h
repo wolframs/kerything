@@ -5,15 +5,20 @@
 #define KERYTHING_PROTOCOL_H
 
 #include <QtCore/QByteArray>
+#include <QtCore/QByteArrayView>
 #include <QtCore/QDataStream>
+#include <QtCore/QtEndian>
 #include <QtCore/QString>
 #include <QtCore/QStringList>
 
+#include <cstring>
+#include <limits>
 #include <optional>
 #include <tuple>
 #include <vector>
 
 #include "BlockDevice.h"
+#include "FileRecord.h"
 #include "LiveUpdateEvent.h"
 
 namespace Protocol {
@@ -21,7 +26,18 @@ namespace Protocol {
 static constexpr quint32 Magic = 0x4B455259; // 'KERY'
 static constexpr quint16 Version = 3;
 static constexpr int HeaderSize = 16;
+static constexpr quint32 MaxPayloadSize = 64u * 1024u * 1024u;
 static const QString ServerName = "/run/kerythingd/kerythingd.sock";
+
+static_assert(HeaderSize == 16);
+
+enum class FrameParseStatus : quint8 {
+    Ok,
+    Incomplete,
+    InvalidMagic,
+    UnsupportedVersion,
+    PayloadTooLarge
+};
 
 enum class MessageType : quint16 {
     Ready = 1,
@@ -75,6 +91,9 @@ static constexpr qsizetype ScanFileRecordNamespaceWireSize =
     sizeof(quint64) + // fsNamespace
     sizeof(quint64);  // parentFsNamespace
 
+static_assert(ScanFileRecordWireSize == 43);
+static_assert(ScanFileRecordNamespaceWireSize == 16);
+
 struct ScanProgress {
     QString phase;
     QString unit;
@@ -87,55 +106,311 @@ struct ScanProgress {
     }
 };
 
-inline QByteArray packMessage(MessageType type, quint32 requestId, const QByteArray& payload)
+inline void writeHeader(
+    uchar* dst,
+    MessageType type,
+    quint32 requestId,
+    quint32 payloadSize
+) noexcept {
+    qToBigEndian<quint32>(Magic, dst + 0);
+    qToBigEndian<quint16>(Version, dst + 4);
+    qToBigEndian<quint16>(static_cast<quint16>(type), dst + 6);
+    qToBigEndian<quint32>(requestId, dst + 8);
+    qToBigEndian<quint32>(payloadSize, dst + 12);
+}
+
+inline void readHeader(const uchar* src, MessageHeader& header) noexcept
 {
-    QByteArray out;
-    QDataStream stream(&out, QIODeviceBase::WriteOnly);
-    stream.setByteOrder(QDataStream::BigEndian);
-    stream.setVersion(QDataStream::Qt_6_0);
+    header.magic = qFromBigEndian<quint32>(src + 0);
+    header.version = qFromBigEndian<quint16>(src + 4);
+    header.type = qFromBigEndian<quint16>(src + 6);
+    header.requestId = qFromBigEndian<quint32>(src + 8);
+    header.payloadSize = qFromBigEndian<quint32>(src + 12);
+}
 
-    const quint32 magic = Magic;
-    const quint16 version = Version;
-    const quint16 msgType = static_cast<quint16>(type);
-    const quint32 payloadSize = static_cast<quint32>(payload.size());
+inline QByteArray packMessage(MessageType type, quint32 requestId, QByteArrayView payload)
+{
+    if (payload.size() < 0 || static_cast<quint64>(payload.size()) > MaxPayloadSize) {
+        return {};
+    }
 
-    stream << magic
-           << version
-           << msgType
-           << requestId
-           << payloadSize;
+    QByteArray out(HeaderSize + payload.size(), Qt::Uninitialized);
+    writeHeader(
+        reinterpret_cast<uchar*>(out.data()),
+        type,
+        requestId,
+        static_cast<quint32>(payload.size())
+    );
 
-    out.append(payload);
+    if (!payload.isEmpty()) {
+        std::memcpy(
+            out.data() + HeaderSize,
+            payload.data(),
+            static_cast<std::size_t>(payload.size())
+        );
+    }
+
     return out;
+}
+
+inline QByteArray packScanFileRecordChunkFrame(
+    quint32 requestId,
+    const std::vector<::FileRecord>& records
+) {
+    if (records.size() > static_cast<std::size_t>(std::numeric_limits<quint32>::max())) {
+        return {};
+    }
+
+    const quint64 payloadSize64 =
+        static_cast<quint64>(sizeof(quint32)) +
+        static_cast<quint64>(records.size()) * static_cast<quint64>(ScanFileRecordWireSize);
+
+    if (payloadSize64 > MaxPayloadSize) {
+        return {};
+    }
+
+    const qsizetype payloadSize = static_cast<qsizetype>(payloadSize64);
+    QByteArray frame(HeaderSize + payloadSize, Qt::Uninitialized);
+    uchar* dst = reinterpret_cast<uchar*>(frame.data());
+
+    writeHeader(dst, MessageType::ScanIndexResultFileRecordChunk, requestId, static_cast<quint32>(payloadSize));
+    dst += HeaderSize;
+
+    qToBigEndian<quint32>(static_cast<quint32>(records.size()), dst);
+    dst += sizeof(quint32);
+
+    for (const ::FileRecord& rec : records) {
+        qToBigEndian<quint64>(rec.fsIndex, dst + 0);
+        qToBigEndian<quint64>(rec.parentFsIndex, dst + 8);
+        qToBigEndian<quint32>(rec.parentRecordIdx, dst + 16);
+        qToBigEndian<quint64>(rec.size, dst + 20);
+        qToBigEndian<quint64>(rec.modificationTime, dst + 28);
+        qToBigEndian<quint32>(rec.nameOffset, dst + 36);
+        qToBigEndian<quint16>(rec.nameLen, dst + 40);
+        dst[42] = rec.flags;
+        dst += ScanFileRecordWireSize;
+    }
+
+    return frame;
+}
+
+inline QByteArray packScanFileRecordNamespaceChunkFrame(
+    quint32 requestId,
+    const std::vector<FileRecordNamespace>& namespaces
+) {
+    if (namespaces.size() > static_cast<std::size_t>(std::numeric_limits<quint32>::max())) {
+        return {};
+    }
+
+    const quint64 payloadSize64 =
+        static_cast<quint64>(sizeof(quint32)) +
+        static_cast<quint64>(namespaces.size()) * static_cast<quint64>(ScanFileRecordNamespaceWireSize);
+
+    if (payloadSize64 > MaxPayloadSize) {
+        return {};
+    }
+
+    const qsizetype payloadSize = static_cast<qsizetype>(payloadSize64);
+    QByteArray frame(HeaderSize + payloadSize, Qt::Uninitialized);
+    uchar* dst = reinterpret_cast<uchar*>(frame.data());
+
+    writeHeader(
+        dst,
+        MessageType::ScanIndexResultFileRecordNamespaceChunk,
+        requestId,
+        static_cast<quint32>(payloadSize)
+    );
+    dst += HeaderSize;
+
+    qToBigEndian<quint32>(static_cast<quint32>(namespaces.size()), dst);
+    dst += sizeof(quint32);
+
+    for (const FileRecordNamespace& entry : namespaces) {
+        qToBigEndian<quint64>(entry.fsNamespace, dst + 0);
+        qToBigEndian<quint64>(entry.parentFsNamespace, dst + 8);
+        dst += ScanFileRecordNamespaceWireSize;
+    }
+
+    return frame;
+}
+
+inline QByteArray packScanStringPoolChunkFrame(
+    quint32 requestId,
+    const std::vector<char>& stringPoolChunk
+) {
+    if (stringPoolChunk.size() > MaxPayloadSize) {
+        return {};
+    }
+
+    const qsizetype payloadSize = static_cast<qsizetype>(stringPoolChunk.size());
+    QByteArray frame(HeaderSize + payloadSize, Qt::Uninitialized);
+    writeHeader(
+        reinterpret_cast<uchar*>(frame.data()),
+        MessageType::ScanIndexResultStringPoolChunk,
+        requestId,
+        static_cast<quint32>(payloadSize)
+    );
+
+    if (payloadSize > 0) {
+        std::memcpy(
+            frame.data() + HeaderSize,
+            stringPoolChunk.data(),
+            stringPoolChunk.size()
+        );
+    }
+
+    return frame;
+}
+
+inline bool unpackScanFileRecordChunkPayload(
+    QByteArrayView payload,
+    std::vector<::FileRecord>& out,
+    QString* errorReason = nullptr
+) {
+    static constexpr qsizetype CountFieldSize = sizeof(quint32);
+
+    if (payload.size() < CountFieldSize) {
+        if (errorReason) {
+            *errorReason = QStringLiteral("malformed FileRecord chunk header");
+        }
+        return false;
+    }
+
+    const uchar* src = reinterpret_cast<const uchar*>(payload.data());
+    const quint32 count = qFromBigEndian<quint32>(src);
+    src += CountFieldSize;
+
+    const quint64 expectedPayloadSize =
+        static_cast<quint64>(CountFieldSize) +
+        static_cast<quint64>(count) * static_cast<quint64>(ScanFileRecordWireSize);
+
+    if (expectedPayloadSize != static_cast<quint64>(payload.size())) {
+        if (errorReason) {
+            *errorReason = QStringLiteral("invalid FileRecord chunk size");
+        }
+        return false;
+    }
+
+    out.resize(count);
+    for (quint32 i = 0; i < count; ++i) {
+        ::FileRecord& rec = out[i];
+        rec.fsIndex = qFromBigEndian<quint64>(src + 0);
+        rec.parentFsIndex = qFromBigEndian<quint64>(src + 8);
+        rec.parentRecordIdx = qFromBigEndian<quint32>(src + 16);
+        rec.size = qFromBigEndian<quint64>(src + 20);
+        rec.modificationTime = qFromBigEndian<quint64>(src + 28);
+        rec.nameOffset = qFromBigEndian<quint32>(src + 36);
+        rec.nameLen = qFromBigEndian<quint16>(src + 40);
+        rec.flags = src[42];
+        src += ScanFileRecordWireSize;
+    }
+
+    return true;
+}
+
+inline bool unpackScanFileRecordNamespaceChunkPayload(
+    QByteArrayView payload,
+    std::vector<FileRecordNamespace>& out,
+    QString* errorReason = nullptr
+) {
+    static constexpr qsizetype CountFieldSize = sizeof(quint32);
+
+    if (payload.size() < CountFieldSize) {
+        if (errorReason) {
+            *errorReason = QStringLiteral("malformed FileRecordNamespace chunk header");
+        }
+        return false;
+    }
+
+    const uchar* src = reinterpret_cast<const uchar*>(payload.data());
+    const quint32 count = qFromBigEndian<quint32>(src);
+    src += CountFieldSize;
+
+    const quint64 expectedPayloadSize =
+        static_cast<quint64>(CountFieldSize) +
+        static_cast<quint64>(count) * static_cast<quint64>(ScanFileRecordNamespaceWireSize);
+
+    if (expectedPayloadSize != static_cast<quint64>(payload.size())) {
+        if (errorReason) {
+            *errorReason = QStringLiteral("invalid FileRecordNamespace chunk size");
+        }
+        return false;
+    }
+
+    out.resize(count);
+    for (quint32 i = 0; i < count; ++i) {
+        FileRecordNamespace& entry = out[i];
+        entry.fsNamespace = qFromBigEndian<quint64>(src + 0);
+        entry.parentFsNamespace = qFromBigEndian<quint64>(src + 8);
+        src += ScanFileRecordNamespaceWireSize;
+    }
+
+    return true;
+}
+
+inline FrameParseStatus tryParseFrameAt(
+    const QByteArray& buffer,
+    qsizetype& readOffset,
+    MessageFrame& frame
+) {
+    if (readOffset < 0 || readOffset > buffer.size()) {
+        return FrameParseStatus::InvalidMagic;
+    }
+
+    const qsizetype available = buffer.size() - readOffset;
+    if (available < HeaderSize) {
+        return FrameParseStatus::Incomplete;
+    }
+
+    MessageHeader header{};
+    const uchar* base = reinterpret_cast<const uchar*>(buffer.constData() + readOffset);
+    readHeader(base, header);
+
+    if (header.magic != Magic) {
+        return FrameParseStatus::InvalidMagic;
+    }
+
+    if (header.version != Version) {
+        return FrameParseStatus::UnsupportedVersion;
+    }
+
+    if (header.payloadSize > MaxPayloadSize) {
+        return FrameParseStatus::PayloadTooLarge;
+    }
+
+    const quint64 totalSize64 =
+        static_cast<quint64>(HeaderSize) + static_cast<quint64>(header.payloadSize);
+    if (totalSize64 > static_cast<quint64>(std::numeric_limits<qsizetype>::max())) {
+        return FrameParseStatus::PayloadTooLarge;
+    }
+
+    if (static_cast<quint64>(available) < totalSize64) {
+        return FrameParseStatus::Incomplete;
+    }
+
+    frame.header = header;
+    const qsizetype payloadSize = static_cast<qsizetype>(header.payloadSize);
+    frame.payload.resize(payloadSize);
+    if (payloadSize > 0) {
+        std::memcpy(
+            frame.payload.data(),
+            buffer.constData() + readOffset + HeaderSize,
+            static_cast<std::size_t>(payloadSize)
+        );
+    }
+
+    readOffset += static_cast<qsizetype>(totalSize64);
+    return FrameParseStatus::Ok;
 }
 
 inline bool tryParseFrame(QByteArray& buffer, MessageFrame& frame)
 {
-    if (buffer.size() < HeaderSize) {
+    qsizetype offset = 0;
+    if (tryParseFrameAt(buffer, offset, frame) != FrameParseStatus::Ok) {
         return false;
     }
 
-    QDataStream stream(buffer);
-    stream.setByteOrder(QDataStream::BigEndian);
-    stream.setVersion(QDataStream::Qt_6_0);
-
-    stream >> frame.header.magic
-           >> frame.header.version
-           >> frame.header.type
-           >> frame.header.requestId
-           >> frame.header.payloadSize;
-
-    if (frame.header.magic != Magic || frame.header.version != Version) {
-        return false;
-    }
-
-    const int totalSize = HeaderSize + static_cast<int>(frame.header.payloadSize);
-    if (buffer.size() < totalSize) {
-        return false;
-    }
-
-    frame.payload = buffer.mid(HeaderSize, frame.header.payloadSize);
-    buffer.remove(0, totalSize);
+    buffer.remove(0, offset);
     return true;
 }
 

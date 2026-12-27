@@ -315,6 +315,7 @@ bool Server::blockDeviceListsEqual(
         if (a.deviceId != b.deviceId ||
             a.devNode != b.devNode ||
             a.fsType != b.fsType ||
+            a.mountedFsType != b.mountedFsType ||
             a.uuid != b.uuid ||
             a.partuuid != b.partuuid ||
             a.label != b.label ||
@@ -341,6 +342,8 @@ void Server::addClientConnection(QLocalSocket* socket)
     connect(connection, &ClientConnection::liveUpdateDevicesChanged,
             this, &Server::updateLiveUpdateWatchers);
 
+    clients_.push_back(connection);
+
     connection->sendReady();
     connection->sendKnownDevices(0, lastKnownDevices_);
 
@@ -353,8 +356,6 @@ void Server::addClientConnection(QLocalSocket* socket)
             );
         }
     }
-
-    clients_.push_back(connection);
 }
 
 void Server::onNewConnection()
@@ -489,9 +490,20 @@ void Server::refreshKnownDevices()
 
 void Server::broadcastKnownDevices(const std::vector<BlockDevice>& devices)
 {
-    for (ClientConnection* client : clients_) {
+    if (clients_.empty()) {
+        return;
+    }
+
+    const QByteArray frame = Protocol::packMessage(
+        Protocol::MessageType::KnownDevices,
+        0,
+        Protocol::makeKnownDevicesPayload(devices)
+    );
+
+    const auto clientsSnapshot = clients_;
+    for (ClientConnection* client : clientsSnapshot) {
         if (client) {
-            client->sendKnownDevices(0, devices);
+            client->sendRawFrame(frame);
         }
     }
 }
@@ -501,14 +513,24 @@ void Server::broadcastLiveUpdateBatch(
     const QString& mountPoint,
     const std::vector<LiveUpdateEvent>& events)
 {
-    if (events.empty()) {
+    if (events.empty() || clients_.empty()) {
         return;
     }
 
-    for (ClientConnection* client : clients_) {
-        if (client) {
-            client->sendLiveUpdateBatch(deviceId, mountPoint, events);
+    QByteArray frame;
+    const auto clientsSnapshot = clients_;
+    for (ClientConnection* client : clientsSnapshot) {
+        if (!client || !client->isSubscribedToLiveUpdates(deviceId)) {
+            continue;
         }
+        if (frame.isEmpty()) {
+            frame = Protocol::packMessage(
+                Protocol::MessageType::LiveUpdateBatch,
+                0,
+                Protocol::makeLiveUpdateBatchPayload(deviceId, mountPoint, events)
+            );
+        }
+        client->sendRawFrame(frame);
     }
 }
 
@@ -517,13 +539,20 @@ void Server::broadcastLiveUpdateStatusChanged(
     LiveUpdateStatus status,
     const QString& reason)
 {
-    if (deviceId.isEmpty()) {
+    if (deviceId.isEmpty() || clients_.empty()) {
         return;
     }
 
-    for (ClientConnection* client : clients_) {
+    const QByteArray frame = Protocol::packMessage(
+        Protocol::MessageType::LiveUpdateStatusChanged,
+        0,
+        Protocol::makeLiveUpdateStatusChangedPayload(deviceId, status, reason)
+    );
+
+    const auto clientsSnapshot = clients_;
+    for (ClientConnection* client : clientsSnapshot) {
         if (client) {
-            client->sendLiveUpdateStatusChanged(deviceId, status, reason);
+            client->sendRawFrame(frame);
         }
     }
 }
@@ -533,14 +562,24 @@ void Server::broadcastLiveUpdateOperationBatch(
     const QString& mountPoint,
     const std::vector<LiveUpdateOperation>& operations)
 {
-    if (operations.empty()) {
+    if (operations.empty() || clients_.empty()) {
         return;
     }
 
-    for (ClientConnection* client : clients_) {
-        if (client) {
-            client->sendLiveUpdateOperationBatch(deviceId, mountPoint, operations);
+    QByteArray frame;
+    const auto clientsSnapshot = clients_;
+    for (ClientConnection* client : clientsSnapshot) {
+        if (!client || !client->isSubscribedToLiveUpdates(deviceId)) {
+            continue;
         }
+        if (frame.isEmpty()) {
+            frame = Protocol::packMessage(
+                Protocol::MessageType::LiveUpdateOperationBatch,
+                0,
+                Protocol::makeLiveUpdateOperationBatchPayload(deviceId, mountPoint, operations)
+            );
+        }
+        client->sendRawFrame(frame);
     }
 }
 

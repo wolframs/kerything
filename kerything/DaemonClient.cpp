@@ -4,6 +4,8 @@
 #include "DaemonClient.h"
 
 #include <QDataStream>
+#include <QElapsedTimer>
+#include <algorithm>
 #include <iostream>
 
 #include "AppController.h"
@@ -13,14 +15,22 @@ DaemonClient::DaemonClient(AppController* controller, QObject* parent)
     : QObject(parent),
       controller_(controller)
 {
+    socket_.setReadBufferSize(8 * 1024 * 1024);
+
     connect(&socket_, &QLocalSocket::connected, this, &DaemonClient::onConnected);
     connect(&socket_, &QLocalSocket::disconnected, this, &DaemonClient::onDisconnected);
     connect(&socket_, &QLocalSocket::readyRead, this, &DaemonClient::onReadyRead);
+    connect(&socket_, &QLocalSocket::bytesWritten, this, &DaemonClient::onBytesWritten);
     connect(&socket_, &QLocalSocket::errorOccurred, this, &DaemonClient::onError);
 
     reconnectTimer_.setSingleShot(true);
     connect(&reconnectTimer_, &QTimer::timeout,
             this, &DaemonClient::tryConnect);
+
+    drainTimer_.setSingleShot(true);
+    drainTimer_.setInterval(0);
+    connect(&drainTimer_, &QTimer::timeout,
+            this, &DaemonClient::drainIncomingData);
 
     tryConnect();
 }
@@ -28,6 +38,7 @@ DaemonClient::DaemonClient(AppController* controller, QObject* parent)
 DaemonClient::~DaemonClient() {
     shuttingDown_ = true;
     reconnectTimer_.stop();
+    drainTimer_.stop();
     connected_ = false;
     ready_ = false;
 
@@ -61,30 +72,16 @@ bool DaemonClient::sendRequest(Protocol::MessageType type, const QByteArray& pay
         return false;
     }
 
+    if (nextRequestId_ == 0) {
+        nextRequestId_ = 1;
+    }
     const quint32 requestId = nextRequestId_++;
 
     if (requestIdOut) {
         *requestIdOut = requestId;
     }
 
-    PendingRequest req;
-    req.requestId = requestId;
-    req.bytes = Protocol::packMessage(type, requestId, payload);;
-
-    pendingRequests_.insert(requestId, QStringLiteral("pending"));
-
-    if (!connected_ || !ready_) {
-        outgoingQueue_.enqueue(std::move(req));
-        return true;
-    }
-
-    const qint64 written = socket_.write(req.bytes);
-    if (written != req.bytes.size()) {
-        outgoingQueue_.enqueue(std::move(req));
-        return false;
-    }
-
-    return true;
+    return enqueueFramedMessage(Protocol::packMessage(type, requestId, payload));
 }
 
 bool DaemonClient::cancelRequest(quint32 requestId)
@@ -93,31 +90,24 @@ bool DaemonClient::cancelRequest(quint32 requestId)
         return false;
     }
 
-    Protocol::MessageHeader header{};
-    header.type = static_cast<quint16>(Protocol::MessageType::CancelRequest);
-    header.requestId = requestId;
-    header.payloadSize = 0;
+    return enqueueFramedMessage(
+        Protocol::packMessage(Protocol::MessageType::CancelRequest, requestId, {})
+    );
+}
 
-    QByteArray bytes;
-    QDataStream out(&bytes, QIODevice::WriteOnly);
-    out.setByteOrder(QDataStream::BigEndian);
-    out.setVersion(QDataStream::Qt_6_0);
+bool DaemonClient::enqueueFramedMessage(QByteArray frame)
+{
+    if (shuttingDown_ || frame.isEmpty()) {
+        return false;
+    }
 
-    out << header.magic
-        << header.version
-        << header.type
-        << header.requestId
-        << header.payloadSize;
+    outgoingQueue_.enqueue(PendingWrite{std::move(frame), 0});
 
     if (!connected_ || !ready_) {
-        PendingRequest req;
-        req.requestId = requestId;
-        req.bytes = bytes;
-        outgoingQueue_.enqueue(std::move(req));
         return true;
     }
 
-    return socket_.write(bytes) == bytes.size();
+    return flushOutgoingQueue();
 }
 
 bool DaemonClient::setLiveUpdateDevices(const QStringList& deviceIds)
@@ -174,15 +164,86 @@ void DaemonClient::onDisconnected()
 
 void DaemonClient::onReadyRead()
 {
-    if (shuttingDown_) {
+    if (shuttingDown_ || !connected_ || drainTimer_.isActive()) {
         return;
     }
 
-    framer_.append(socket_.readAll());
+    drainIncomingData();
+}
+
+void DaemonClient::onBytesWritten(qint64 bytes)
+{
+    Q_UNUSED(bytes);
+
+    if (!outgoingQueue_.isEmpty()) {
+        flushOutgoingQueue();
+    }
+}
+
+void DaemonClient::drainIncomingData()
+{
+    if (shuttingDown_ || !connected_) {
+        return;
+    }
+
+    static constexpr qint64 MaxSocketReadChunkBytes = 4 * 1024 * 1024;
+    static constexpr int MaxFramesPerSlice = 8;
+    static constexpr qint64 MaxSliceMs = 8;
+
+    QElapsedTimer sliceTimer;
+    sliceTimer.start();
 
     Protocol::MessageFrame frame;
-    while (framer_.tryTake(frame)) {
-        handleMessage(frame.header, frame.payload);
+    int framesProcessed = 0;
+    bool yieldedEarly = false;
+
+    while (!shuttingDown_ && connected_) {
+        Protocol::FrameParseStatus status = Protocol::FrameParseStatus::Incomplete;
+        if (framer_.tryTake(frame, &status)) {
+            handleMessage(frame.header, frame.payload);
+            ++framesProcessed;
+
+            if (shuttingDown_ || !connected_) {
+                return;
+            }
+
+            if (framesProcessed >= MaxFramesPerSlice || sliceTimer.elapsed() >= MaxSliceMs) {
+                yieldedEarly = true;
+                break;
+            }
+
+            continue;
+        }
+
+        if (status != Protocol::FrameParseStatus::Incomplete) {
+            std::cerr << "Daemon protocol framing error status="
+                      << static_cast<unsigned>(status) << "\n";
+            resetConnectionState();
+            socket_.abort();
+            scheduleReconnect();
+            return;
+        }
+
+        const qint64 available = socket_.bytesAvailable();
+        if (available <= 0) {
+            break;
+        }
+
+        const QByteArray chunk = socket_.read(std::min<qint64>(available, MaxSocketReadChunkBytes));
+        if (chunk.isEmpty()) {
+            break;
+        }
+
+        framer_.append(chunk);
+
+        if (sliceTimer.elapsed() >= MaxSliceMs) {
+            yieldedEarly = true;
+            break;
+        }
+    }
+
+    if (!shuttingDown_ && connected_ && yieldedEarly && !drainTimer_.isActive()) {
+        drainTimer_.start();
     }
 }
 
@@ -207,35 +268,64 @@ void DaemonClient::onError(QLocalSocket::LocalSocketError)
     scheduleReconnect();
 }
 
-void DaemonClient::flushOutgoingQueue()
+bool DaemonClient::flushOutgoingQueue()
 {
-    if (shuttingDown_ || !connected_ || !ready_) {
-        return;
+    if (shuttingDown_ || !connected_ || !ready_ ||
+        socket_.state() != QLocalSocket::ConnectedState ||
+        !socket_.isWritable()) {
+        return false;
     }
 
     while (!outgoingQueue_.isEmpty()) {
-        const PendingRequest req = outgoingQueue_.head();
+        PendingWrite& front = outgoingQueue_.head();
+        const qsizetype remaining = front.bytes.size() - front.offset;
 
-        const qint64 written = socket_.write(req.bytes);
-        if (written != req.bytes.size()) {
-            socket_.flush();
-            return;
+        if (remaining <= 0) {
+            outgoingQueue_.dequeue();
+            continue;
+        }
+
+        const qint64 written = socket_.write(front.bytes.constData() + front.offset, remaining);
+        if (written < 0) {
+            std::cerr << "Daemon socket write error: "
+                      << socket_.errorString().toStdString()
+                      << "\n";
+            resetConnectionState();
+            socket_.abort();
+            scheduleReconnect();
+            return false;
+        }
+
+        if (written == 0) {
+            return true;
+        }
+
+        front.offset += static_cast<qsizetype>(written);
+        if (front.offset < front.bytes.size()) {
+            return true;
         }
 
         outgoingQueue_.dequeue();
     }
 
-    socket_.flush();
+    return true;
+}
+
+void DaemonClient::releaseScanScratchBuffers()
+{
+    std::vector<FileRecord>{}.swap(fileRecordChunkScratch_);
+    std::vector<FileRecordNamespace>{}.swap(fileRecordNamespaceChunkScratch_);
 }
 
 void DaemonClient::resetConnectionState()
 {
+    drainTimer_.stop();
     setReadyState(false);
     setConnectedState(false);
 
-    framer_ = SocketFramer{};
-    pendingRequests_.clear();
+    framer_.clear();
     outgoingQueue_.clear();
+    releaseScanScratchBuffers();
 }
 
 void DaemonClient::setConnectedState(bool connected)
@@ -470,152 +560,45 @@ void DaemonClient::handleScanIndexResultFileRecordChunk(
     const Protocol::MessageHeader& header,
     const QByteArray& payload)
 {
-    static constexpr qsizetype CountFieldSize = sizeof(quint32);
-    static constexpr qsizetype EntryWireSize = Protocol::ScanFileRecordWireSize;
-
-    if (payload.size() < CountFieldSize) {
-        std::cerr << "Malformed ScanIndexResultFileRecordChunk payload header\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("malformed FileRecord chunk header")
-        );
+    QString errorReason;
+    if (!Protocol::unpackScanFileRecordChunkPayload(payload, fileRecordChunkScratch_, &errorReason)) {
+        std::cerr << "Invalid ScanIndexResultFileRecordChunk: "
+                  << errorReason.toStdString() << "\n";
+        releaseScanScratchBuffers();
+        Q_EMIT scanFailed(header.requestId, errorReason);
         return;
-    }
-
-    QDataStream in(payload);
-    in.setByteOrder(QDataStream::BigEndian);
-    in.setVersion(QDataStream::Qt_6_0);
-
-    quint32 count = 0;
-    in >> count;
-
-    if (in.status() != QDataStream::Ok) {
-        std::cerr << "Malformed ScanIndexResultFileRecordChunk payload header\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("malformed FileRecord chunk header")
-        );
-        return;
-    }
-
-    const quint64 expectedPayloadSize =
-        static_cast<quint64>(CountFieldSize) +
-        static_cast<quint64>(count) * static_cast<quint64>(EntryWireSize);
-
-    if (expectedPayloadSize != static_cast<quint64>(payload.size())) {
-        std::cerr << "Invalid ScanIndexResultFileRecordChunk payload size\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("invalid FileRecord chunk size")
-        );
-        return;
-    }
-
-    std::vector<FileRecord> chunk;
-    chunk.reserve(count);
-
-    for (quint32 i = 0; i < count; ++i) {
-        FileRecord rec{};
-        in >> rec.fsIndex
-           >> rec.parentFsIndex
-           >> rec.parentRecordIdx
-           >> rec.size
-           >> rec.modificationTime
-           >> rec.nameOffset
-           >> rec.nameLen
-           >> rec.flags;
-
-        if (in.status() != QDataStream::Ok) {
-            std::cerr << "Malformed ScanIndexResultFileRecordChunk entry\n";
-            Q_EMIT scanFailed(
-                header.requestId,
-                QStringLiteral("malformed FileRecord chunk entry")
-            );
-            return;
-        }
-
-        chunk.push_back(rec);
     }
 
 #ifdef KERYTHING_ENABLE_LOGGING
     std::cout << "Received file record chunk requestId=" << header.requestId
-              << " count=" << chunk.size() << "\n";
+              << " count=" << fileRecordChunkScratch_.size() << "\n";
 #endif
 
-    Q_EMIT scanFileRecordChunkReceived(header.requestId, chunk);
+    Q_EMIT scanFileRecordChunkReceived(header.requestId, fileRecordChunkScratch_);
 }
 
 void DaemonClient::handleScanIndexResultFileRecordNamespaceChunk(
     const Protocol::MessageHeader& header,
     const QByteArray& payload)
 {
-    static constexpr qsizetype CountFieldSize = sizeof(quint32);
-    static constexpr qsizetype EntryWireSize = Protocol::ScanFileRecordNamespaceWireSize;
-
-    if (payload.size() < CountFieldSize) {
-        std::cerr << "Malformed ScanIndexResultFileRecordNamespaceChunk payload header\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("malformed FileRecordNamespace chunk header")
-        );
+    QString errorReason;
+    if (!Protocol::unpackScanFileRecordNamespaceChunkPayload(
+            payload,
+            fileRecordNamespaceChunkScratch_,
+            &errorReason)) {
+        std::cerr << "Invalid ScanIndexResultFileRecordNamespaceChunk: "
+                  << errorReason.toStdString() << "\n";
+        releaseScanScratchBuffers();
+        Q_EMIT scanFailed(header.requestId, errorReason);
         return;
-    }
-
-    QDataStream in(payload);
-    in.setByteOrder(QDataStream::BigEndian);
-    in.setVersion(QDataStream::Qt_6_0);
-
-    quint32 count = 0;
-    in >> count;
-
-    if (in.status() != QDataStream::Ok) {
-        std::cerr << "Malformed ScanIndexResultFileRecordNamespaceChunk payload header\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("malformed FileRecordNamespace chunk header")
-        );
-        return;
-    }
-
-    const quint64 expectedPayloadSize =
-        static_cast<quint64>(CountFieldSize) +
-        static_cast<quint64>(count) * static_cast<quint64>(EntryWireSize);
-
-    if (expectedPayloadSize != static_cast<quint64>(payload.size())) {
-        std::cerr << "Invalid ScanIndexResultFileRecordNamespaceChunk payload size\n";
-        Q_EMIT scanFailed(
-            header.requestId,
-            QStringLiteral("invalid FileRecordNamespace chunk size")
-        );
-        return;
-    }
-
-    std::vector<FileRecordNamespace> chunk;
-    chunk.reserve(count);
-
-    for (quint32 i = 0; i < count; ++i) {
-        FileRecordNamespace entry{};
-        in >> entry.fsNamespace
-           >> entry.parentFsNamespace;
-
-        if (in.status() != QDataStream::Ok) {
-            std::cerr << "Malformed ScanIndexResultFileRecordNamespaceChunk entry\n";
-            Q_EMIT scanFailed(
-                header.requestId,
-                QStringLiteral("malformed FileRecordNamespace chunk entry")
-            );
-            return;
-        }
-
-        chunk.push_back(entry);
     }
 
 #ifdef KERYTHING_ENABLE_LOGGING
     std::cout << "Received file record namespace chunk requestId=" << header.requestId
-              << " count=" << chunk.size() << "\n";
+              << " count=" << fileRecordNamespaceChunkScratch_.size() << "\n";
 #endif
 
-    Q_EMIT scanFileRecordNamespaceChunkReceived(header.requestId, chunk);
+    Q_EMIT scanFileRecordNamespaceChunkReceived(header.requestId, fileRecordNamespaceChunkScratch_);
 }
 
 void DaemonClient::handleScanIndexResultStringPoolChunk(
@@ -654,7 +637,7 @@ void DaemonClient::handleScanCompleted(const Protocol::MessageHeader& header, co
               << "\n";
 #endif
 
-    pendingRequests_.remove(header.requestId);
+    releaseScanScratchBuffers();
     Q_EMIT scanCompleted(header.requestId, deviceId, devNode, fsType);
 }
 
@@ -668,7 +651,7 @@ void DaemonClient::handleScanCancelled(const Protocol::MessageHeader& header, co
     in >> deviceId;
 
     if (in.status() != QDataStream::Ok) {
-        std::cerr << "Malformed ScanCompleted payload\n";
+        std::cerr << "Malformed ScanCancelled payload\n";
         return;
     }
 
@@ -678,7 +661,7 @@ void DaemonClient::handleScanCancelled(const Protocol::MessageHeader& header, co
               << "\n";
 #endif
 
-    pendingRequests_.remove(header.requestId);
+    releaseScanScratchBuffers();
     Q_EMIT scanCancelled(header.requestId, deviceId);
 }
 
@@ -783,5 +766,6 @@ void DaemonClient::handleErrorMessage(const Protocol::MessageHeader& header, con
     std::cerr << "Server error requestId=" << header.requestId
               << ": " << errorText.toStdString() << "\n";
 
+    releaseScanScratchBuffers();
     Q_EMIT scanFailed(header.requestId, errorText);
 }

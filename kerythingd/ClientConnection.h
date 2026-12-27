@@ -16,6 +16,7 @@
 #include <QPointer>
 #include <QLocalSocket>
 #include <QHash>
+#include <QSet>
 #include <QThread>
 #include <memory>
 
@@ -26,6 +27,7 @@ public:
     explicit ClientConnection(QLocalSocket* socket, QObject* parent = nullptr);
     ~ClientConnection() override;
 
+    bool sendRawFrame(const QByteArray& frame);
     void sendReady();
     void sendScanStarted(
         quint32 requestId,
@@ -37,9 +39,6 @@ public:
         const QString& primaryMountPoint
     );
     void sendScanProgress(quint32 requestId, const Protocol::ScanProgress& progress);
-    bool sendScanFileRecordChunk(quint32 requestId, const std::vector<FileRecord>& fileRecordChunk);
-    bool sendScanFileRecordNamespaceChunk(quint32 requestId, const std::vector<FileRecordNamespace>& namespaceChunk);
-    bool sendScanStringPoolChunk(quint32 requestId, const std::vector<char>& stringPoolChunk);
     void sendScanCompleted(quint32 requestId, const QString& deviceId, const QString& devNode, const QString& fsType);
     void sendScanCancelled(quint32 requestId, const QString& deviceId);
     void sendKnownDevices(quint32 requestId, const std::vector<BlockDevice>& devices);
@@ -60,7 +59,8 @@ public:
     );
     void sendError(quint32 requestId, const QString& errorText);
 
-    [[nodiscard]] QStringList liveUpdateDeviceIds() const;
+    [[nodiscard]] const QSet<QString>& liveUpdateDeviceIds() const noexcept;
+    [[nodiscard]] bool isSubscribedToLiveUpdates(const QString& deviceId) const;
 
 Q_SIGNALS:
     void disconnected(ClientConnection* connection);
@@ -68,7 +68,10 @@ Q_SIGNALS:
 
 private Q_SLOTS:
     void onReadyRead();
+    void onBytesWritten(qint64 bytes);
+    void onSocketError(QLocalSocket::LocalSocketError error);
     void onDisconnected();
+    void onScanChunkFrameReady(quint32 requestId, const QByteArray& frame);
 
 private:
     void handleFrame(const Protocol::MessageHeader& header, const QByteArray& payload);
@@ -77,18 +80,19 @@ private:
     void handleListKnownDevices(quint32 requestId);
     void handleSetLiveUpdateDevices(const QByteArray& payload);
 
-    bool sendFrame(Protocol::MessageType type, quint32 requestId, const QByteArray& payload) const;
-    QByteArray encodeFrame(Protocol::MessageType type, quint32 requestId, const QByteArray& payload) const;
-    void cancelAllJobs();
+    bool sendFrame(Protocol::MessageType type, quint32 requestId, const QByteArray& payload);
+    void handleWriteFailure(const QString& reason);
+    void cancelAllJobs(bool closeBackpressure);
 
     QPointer<QLocalSocket> socket_;
     SocketFramer framer_;
 
+    std::shared_ptr<ScanBackpressure> backpressure_;
     QThread scanThread_;
     ScannerWorker* scannerWorker_ = nullptr;
 
     QHash<quint32, std::shared_ptr<ScanJob>> activeJobs_;
-    QStringList liveUpdateDeviceIds_;
+    QSet<QString> liveUpdateDeviceIds_;
     bool shuttingDown_ = false;
 };
 
