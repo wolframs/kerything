@@ -6,9 +6,13 @@
 
 #include <QLocalServer>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QSocketNotifier>
+#include <QThread>
 #include <QTimer>
+#include <memory>
+#include <vector>
 
 #include "BlockDevice.h"
 #include "ClientConnection.h"
@@ -20,6 +24,7 @@ class Server : public QObject {
 
 public:
     explicit Server(QObject* parent = nullptr);
+    ~Server() override;
 
 private:
     static std::optional<gid_t> resolveSocketGroupId();
@@ -41,11 +46,39 @@ private Q_SLOTS:
     void onNewConnection();
     void onSystemdSocketActivated();
     void onClientDisconnected(ClientConnection* connection);
+    void onScanRequested(
+        ClientConnection* connection,
+        std::shared_ptr<ScanJob> job,
+        std::shared_ptr<ScanBackpressure> backpressure
+    );
+    void onScanCancelRequested(ClientConnection* connection, quint32 requestId);
     void scheduleKnownDevicesRefresh();
     void refreshKnownDevices();
     void maybeShutdownAfterIdle();
 
 private:
+    struct PendingScan {
+        QPointer<ClientConnection> client;
+        std::shared_ptr<ScanJob> job;
+        std::shared_ptr<ScanBackpressure> backpressure;
+    };
+
+    struct ActiveScan {
+        quint64 id = 0;
+        QPointer<ClientConnection> client;
+        std::shared_ptr<ScanJob> job;
+        std::shared_ptr<ScanBackpressure> backpressure;
+        QThread* thread = nullptr;
+        ScannerWorker* worker = nullptr;
+    };
+
+    static constexpr std::size_t kMaxConcurrentScans = 4;
+
+    void dispatchPendingScans();
+    void startScan(PendingScan pending);
+    void onActiveScanFinished(quint64 scanId);
+    [[nodiscard]] bool canStartScanNow(const ScanJob& job) const;
+
     void broadcastKnownDevices(const std::vector<BlockDevice>& devices);
     void broadcastLiveUpdateBatch(
         const QString& deviceId,
@@ -76,6 +109,11 @@ private:
     QTimer knownDevicesRefreshTimer_;
     QTimer idleShutdownTimer_;
     std::vector<BlockDevice> lastKnownDevices_;
+
+    std::vector<PendingScan> pendingScans_;
+    std::vector<ActiveScan> activeScans_;
+    quint64 nextScanId_ = 1;
+    bool shuttingDown_ = false;
 };
 
 #endif //KERYTHINGD_SERVER_H

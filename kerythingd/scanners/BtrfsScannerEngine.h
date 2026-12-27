@@ -11,6 +11,10 @@
 
 namespace BtrfsScannerEngine {
 
+    struct ScanOptions {
+        bool deviceIsRotational = false;
+    };
+
     struct DebugScanOptions {
         bool printMountTable = true;
         bool printRecords = true;
@@ -43,7 +47,8 @@ namespace BtrfsScannerEngine {
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk,
         const ScannerHelper::ErrorCallback& onError,
         const ScannerHelper::CancelCallback& shouldCancel,
-        const ScannerHelper::ProgressCallback& onProgress
+        const ScannerHelper::ProgressCallback& onProgress,
+        const ScanOptions& options = {}
     );
 
     /**

@@ -61,15 +61,62 @@ namespace Ext4ScannerEngine {
         constexpr uint32_t kInvalidRecordIndex = 0xFFFFFFFF;
         constexpr uint64_t kProgressEvery = 4096; // must be power of two
         constexpr uint32_t kInodeSlotProgressEvery = 262144; // must be power of two
+        constexpr uint32_t kInodeCancelCheckEvery = 4096; // must be power of two
         constexpr uint32_t kDirEntryCancelCheckEvery = 1024; // must be power of two
         constexpr uint32_t kDirectoryCancelCheckEvery = 256; // must be power of two
         constexpr uint32_t kParallelDirectoryChunkSize = 128;
         constexpr uint32_t kMinDirectoriesForParallelScan = 1024;
         constexpr uint32_t kMaxParallelDirectoryWorkers = 16;
+        constexpr dgrp_t kParallelInodeGroupChunkSize = 4;
         constexpr uint32_t kMinBlockGroupsForParallelInodeScan = 256;
         constexpr uint32_t kMinInodeSlotsForParallelInodeScan = 1'000'000;
         constexpr uint32_t kMinUsedInodesForParallelInodeScan = 100'000;
         constexpr uint32_t kMaxParallelInodeWorkers = 8;
+
+        [[nodiscard]] int chooseInodeScanBufferBlocks(ext2_filsys fs) noexcept
+        {
+            if (!fs || fs->inode_blocks_per_group == 0) {
+                return 512;
+            }
+            return std::clamp<int>(static_cast<int>(fs->inode_blocks_per_group), 64, 4096);
+        }
+
+        [[nodiscard]] bool isGroupInodeTableEmpty(ext2_filsys fs,
+                                                  dgrp_t group,
+                                                  uint32_t inodesPerGroup,
+                                                  bool hasGroupCsum) noexcept
+        {
+            if (ext2fs_bg_free_inodes_count(fs, group) >= inodesPerGroup) {
+                return true;
+            }
+            if (hasGroupCsum && ext2fs_bg_flags_test(fs, group, EXT2_BG_INODE_UNINIT)) {
+                return true;
+            }
+            return false;
+        }
+
+        [[nodiscard]] uint64_t lastInitializedInodeInGroup(ext2_filsys fs,
+                                                           dgrp_t group,
+                                                           uint32_t inodesPerGroup,
+                                                           uint64_t totalInodes,
+                                                           bool hasGroupCsum) noexcept
+        {
+            const uint64_t groupFirst = static_cast<uint64_t>(group) * inodesPerGroup + 1;
+            if (groupFirst > totalInodes) {
+                return 0;
+            }
+
+            uint32_t usedSlots = inodesPerGroup;
+            if (hasGroupCsum) {
+                const uint32_t unused = ext2fs_bg_itable_unused(fs, group);
+                if (unused >= inodesPerGroup) {
+                    return 0;
+                }
+                usedSlots = inodesPerGroup - unused;
+            }
+
+            return std::min<uint64_t>(totalInodes, groupFirst + usedSlots - 1);
+        }
 
         enum class Ext4DiagnosticsMode : uint8_t {
             None,
@@ -501,7 +548,7 @@ namespace Ext4ScannerEngine {
 #endif
 
             ext2_inode_scan scan = nullptr;
-            constexpr int bufferBlocks = 4096;
+            const int bufferBlocks = chooseInodeScanBufferBlocks(fs);
 
             errcode_t retval = ext2fs_open_inode_scan(fs, bufferBlocks, &scan);
             if (retval) {
@@ -509,11 +556,17 @@ namespace Ext4ScannerEngine {
                 return false;
             }
 
+            const dgrp_t groupCount = fs->group_desc_count;
+            const uint32_t inodesPerGroup = fs->super->s_inodes_per_group;
+            const bool hasGroupCsum = ext2fs_has_group_desc_csum(fs) != 0;
+
             ext2_ino_t ino = 0;
             ext2_inode inode{};
 
             uint64_t usedInodesSeen = 0;
             uint64_t lastProgressInode = 0;
+            uint64_t slotsChecked = 0;
+            bool scanPositioned = false;
 
             if (onProgress) {
                 onProgress(Protocol::ScanProgress{
@@ -524,50 +577,121 @@ namespace Ext4ScannerEngine {
                 });
             }
 
-            while (true) {
-                retval = ext2fs_get_next_inode(scan, &ino, &inode);
-                if (retval) {
-                    ext2fs_close_inode_scan(scan);
-                    reportError(onError, makeExt2Error("ext2fs_get_next_inode failed", retval));
-                    return false;
-                }
-
-                if (ino == 0) {
-                    break;
-                }
-
-                if (onProgress &&
-                    static_cast<uint64_t>(ino) >= lastProgressInode + kInodeSlotProgressEvery) {
-                    lastProgressInode = static_cast<uint64_t>(ino);
-
-                    onProgress(Protocol::ScanProgress{
-                        .phase = QStringLiteral("Reading inode table"),
-                        .unit = QStringLiteral("slots"),
-                        .processed = std::min<uint64_t>(lastProgressInode, totalInodes),
-                        .total = totalInodes
-                    });
-                }
-
-                if (inode.i_links_count == 0) {
-                    continue;
-                }
-
-                ++usedInodesSeen;
-
-                const FileStats stats = makeFileStats(inode);
-
-                inodeStats.push_back(InodeStatsEntry{
-                    static_cast<uint32_t>(ino),
-                    stats
-                });
-
-                if ((stats.flags & FileRecord_IsDir) != 0) {
-                    directoryInodes.push_back(static_cast<uint32_t>(ino));
-                }
-
+            for (dgrp_t group = 0; group < groupCount; ++group) {
                 if (shouldCancel && shouldCancel()) {
                     ext2fs_close_inode_scan(scan);
                     return false;
+                }
+
+                if (isGroupInodeTableEmpty(fs, group, inodesPerGroup, hasGroupCsum)) {
+                    scanPositioned = false;
+                    const uint64_t groupEnd = std::min<uint64_t>(
+                        totalInodes,
+                        static_cast<uint64_t>(group + 1) * inodesPerGroup
+                    );
+                    if (onProgress && groupEnd >= lastProgressInode + kInodeSlotProgressEvery) {
+                        lastProgressInode = groupEnd;
+                        onProgress(Protocol::ScanProgress{
+                            .phase = QStringLiteral("Reading inode table"),
+                            .unit = QStringLiteral("slots"),
+                            .processed = groupEnd,
+                            .total = totalInodes
+                        });
+                    }
+                    continue;
+                }
+
+                const uint64_t groupFirstInode = static_cast<uint64_t>(group) * inodesPerGroup + 1;
+                const uint64_t groupFullEndInode = std::min<uint64_t>(
+                    totalInodes,
+                    static_cast<uint64_t>(group + 1) * inodesPerGroup
+                );
+                const uint64_t groupLastInode = lastInitializedInodeInGroup(
+                    fs,
+                    group,
+                    inodesPerGroup,
+                    totalInodes,
+                    hasGroupCsum
+                );
+
+                if (groupLastInode < groupFirstInode) {
+                    scanPositioned = false;
+                    continue;
+                }
+
+                if (!scanPositioned) {
+                    retval = ext2fs_inode_scan_goto_blockgroup(scan, group);
+                    if (retval) {
+                        ext2fs_close_inode_scan(scan);
+                        reportError(onError, makeExt2Error("ext2fs_inode_scan_goto_blockgroup failed", retval));
+                        return false;
+                    }
+                    scanPositioned = true;
+                }
+
+                while (true) {
+                    retval = ext2fs_get_next_inode(scan, &ino, &inode);
+                    if (retval) {
+                        ext2fs_close_inode_scan(scan);
+                        reportError(onError, makeExt2Error("ext2fs_get_next_inode failed", retval));
+                        return false;
+                    }
+
+                    if (ino == 0) {
+                        scanPositioned = false;
+                        break;
+                    }
+
+                    const uint64_t ino64 = static_cast<uint64_t>(ino);
+                    if (ino64 < groupFirstInode) {
+                        continue;
+                    }
+                    if (ino64 > groupLastInode) {
+                        scanPositioned = false;
+                        break;
+                    }
+
+                    ++slotsChecked;
+                    if ((slotsChecked & (kInodeCancelCheckEvery - 1)) == 0) {
+                        if (shouldCancel && shouldCancel()) {
+                            ext2fs_close_inode_scan(scan);
+                            return false;
+                        }
+                    }
+
+                    if (onProgress && ino64 >= lastProgressInode + kInodeSlotProgressEvery) {
+                        lastProgressInode = ino64;
+                        onProgress(Protocol::ScanProgress{
+                            .phase = QStringLiteral("Reading inode table"),
+                            .unit = QStringLiteral("slots"),
+                            .processed = std::min<uint64_t>(lastProgressInode, totalInodes),
+                            .total = totalInodes
+                        });
+                    }
+
+                    if (inode.i_links_count != 0) {
+                        ++usedInodesSeen;
+
+                        const FileStats stats = makeFileStats(inode);
+
+                        inodeStats.push_back(InodeStatsEntry{
+                            static_cast<uint32_t>(ino),
+                            stats
+                        });
+
+                        if ((stats.flags & FileRecord_IsDir) != 0) {
+                            directoryInodes.push_back(static_cast<uint32_t>(ino));
+                        }
+                    }
+
+                    // Break BEFORE calling ext2fs_get_next_inode again so libext2fs
+                    // does not read the unused tail or a skipped next block group.
+                    if (ino64 >= groupLastInode) {
+                        if (groupLastInode < groupFullEndInode) {
+                            scanPositioned = false;
+                        }
+                        break;
+                    }
                 }
             }
 
@@ -651,35 +775,37 @@ namespace Ext4ScannerEngine {
                 });
             }
 
+            struct ChunkSpan {
+                uint32_t workerIdx = 0;
+                std::size_t statsOffset = 0;
+                std::size_t statsCount = 0;
+                std::size_t dirsOffset = 0;
+                std::size_t dirsCount = 0;
+            };
+
+            const std::size_t chunkCount =
+                (static_cast<std::size_t>(groupCount) + kParallelInodeGroupChunkSize - 1) /
+                kParallelInodeGroupChunkSize;
+            std::vector<ChunkSpan> chunkSpans(chunkCount);
+
             const std::string devicePathStd = devicePath.toStdString();
 
+            std::atomic_size_t nextChunk{0};
             std::atomic_bool sharedAbort{false};
             std::atomic_uint64_t completedGroups{0};
 
             std::mutex progressMutex;
-            std::mutex errorMutex;
+            uint64_t lastReportedProcessed = 0;
 
             std::vector<InodeStatsWorkerResult> workerResults(workerCount);
             std::vector<std::thread> workers;
             workers.reserve(workerCount);
 
-            const dgrp_t groupsPerWorker =
-                static_cast<dgrp_t>((groupCount + workerCount - 1) / workerCount);
+            const uint64_t estimatedPerWorker =
+                std::max<uint64_t>(1024, inodesInUse / std::max<uint32_t>(workerCount, 1));
 
             for (uint32_t workerIdx = 0; workerIdx < workerCount; ++workerIdx) {
-                const dgrp_t beginGroup =
-                    static_cast<dgrp_t>(workerIdx * groupsPerWorker);
-
-                if (beginGroup >= groupCount) {
-                    break;
-                }
-
-                const dgrp_t endGroup = std::min<dgrp_t>(
-                    groupCount,
-                    static_cast<dgrp_t>(beginGroup + groupsPerWorker)
-                );
-
-                workers.emplace_back([&, workerIdx, beginGroup, endGroup]() {
+                workers.emplace_back([&, workerIdx]() {
                     InodeStatsWorkerResult& result = workerResults[workerIdx];
 
                     ext2_filsys workerFs = nullptr;
@@ -701,7 +827,7 @@ namespace Ext4ScannerEngine {
                     }
 
                     ext2_inode_scan scan = nullptr;
-                    constexpr int bufferBlocks = 4096;
+                    const int bufferBlocks = chooseInodeScanBufferBlocks(workerFs);
 
                     retval = ext2fs_open_inode_scan(workerFs, bufferBlocks, &scan);
                     if (retval) {
@@ -713,90 +839,22 @@ namespace Ext4ScannerEngine {
                         return;
                     }
 
-                    retval = ext2fs_inode_scan_goto_blockgroup(scan, beginGroup);
-                    if (retval) {
-                        result.failed = true;
-                        result.errorMessage =
-                            makeExt2Error("ext2fs_inode_scan_goto_blockgroup failed for ext4 inode scan worker", retval);
-                        sharedAbort.store(true, std::memory_order_relaxed);
-                        ext2fs_close_inode_scan(scan);
-                        ext2fs_close(workerFs);
-                        return;
-                    }
+                    const bool hasGroupCsum = ext2fs_has_group_desc_csum(workerFs) != 0;
 
-                    const uint64_t beginInode =
-                        static_cast<uint64_t>(beginGroup) * inodesPerGroup + 1;
-
-                    const uint64_t endInodeExclusive = std::min<uint64_t>(
-                        totalInodes + 1,
-                        static_cast<uint64_t>(endGroup) * inodesPerGroup + 1
-                    );
-
-                    if (endInodeExclusive <= beginInode) {
-                        ext2fs_close_inode_scan(scan);
-                        ext2fs_close(workerFs);
-                        return;
-                    }
-
-                    const uint64_t workerInodeSlots = endInodeExclusive - beginInode;
-                    const uint64_t workerEstimatedUsedInodes =
-                        std::max<uint64_t>(
-                            1024,
-                            (inodesInUse * workerInodeSlots) / std::max<uint64_t>(totalInodes, 1)
-                        );
-
-                    result.inodeStats.reserve(static_cast<std::size_t>(workerEstimatedUsedInodes));
+                    result.inodeStats.reserve(static_cast<std::size_t>(estimatedPerWorker));
                     result.directoryInodes.reserve(static_cast<std::size_t>(
-                        std::max<uint64_t>(256, workerEstimatedUsedInodes / 8)
+                        std::max<uint64_t>(256, estimatedPerWorker / 8)
                     ));
 
                     ext2_ino_t ino = 0;
                     ext2_inode inode{};
-                    dgrp_t lastCompletedGroup = beginGroup;
+                    uint64_t slotsChecked = 0;
 
                     while (!sharedAbort.load(std::memory_order_relaxed)) {
-                        retval = ext2fs_get_next_inode(scan, &ino, &inode);
-                        if (retval) {
-                            result.failed = true;
-                            result.errorMessage =
-                                makeExt2Error("ext2fs_get_next_inode failed for ext4 inode scan worker", retval);
-                            sharedAbort.store(true, std::memory_order_relaxed);
+                        const std::size_t chunkIdx =
+                            nextChunk.fetch_add(1, std::memory_order_relaxed);
+                        if (chunkIdx >= chunkCount) {
                             break;
-                        }
-
-                        if (ino == 0 || static_cast<uint64_t>(ino) >= endInodeExclusive) {
-                            break;
-                        }
-
-                        if (static_cast<uint64_t>(ino) < beginInode) {
-                            continue;
-                        }
-
-                        const dgrp_t currentGroup = static_cast<dgrp_t>(
-                            (static_cast<uint64_t>(ino) - 1) / inodesPerGroup
-                        );
-
-                        while (lastCompletedGroup < currentGroup &&
-                               lastCompletedGroup < endGroup) {
-                            const uint64_t groupsDone =
-                                completedGroups.fetch_add(1, std::memory_order_relaxed) + 1;
-
-                            ++lastCompletedGroup;
-
-                            if (onProgress && ((groupsDone & 31u) == 0)) {
-                                const quint64 processed = std::min<quint64>(
-                                    totalInodes,
-                                    groupsDone * static_cast<uint64_t>(inodesPerGroup)
-                                );
-
-                                std::lock_guard lock(progressMutex);
-                                onProgress(Protocol::ScanProgress{
-                                    .phase = QStringLiteral("Reading inode table"),
-                                    .unit = QStringLiteral("slots"),
-                                    .processed = processed,
-                                    .total = totalInodes
-                                });
-                            }
                         }
 
                         if (shouldCancel && shouldCancel()) {
@@ -805,45 +863,147 @@ namespace Ext4ScannerEngine {
                             break;
                         }
 
-                        if (inode.i_links_count == 0) {
-                            continue;
-                        }
+                        const dgrp_t beginGroup =
+                            static_cast<dgrp_t>(chunkIdx * kParallelInodeGroupChunkSize);
+                        const dgrp_t endGroup = std::min<dgrp_t>(
+                            groupCount,
+                            static_cast<dgrp_t>(beginGroup + kParallelInodeGroupChunkSize)
+                        );
 
-                        ++result.usedInodesSeen;
+                        const std::size_t statsStart = result.inodeStats.size();
+                        const std::size_t dirsStart = result.directoryInodes.size();
+                        bool scanPositioned = false;
 
-                        const FileStats stats = makeFileStats(inode);
+                        for (dgrp_t group = beginGroup; group < endGroup; ++group) {
+                            if (sharedAbort.load(std::memory_order_relaxed)) {
+                                break;
+                            }
 
-                        result.inodeStats.push_back(InodeStatsEntry{
-                            static_cast<uint32_t>(ino),
-                            stats
-                        });
+                            if (isGroupInodeTableEmpty(workerFs, group, inodesPerGroup, hasGroupCsum)) {
+                                scanPositioned = false;
+                                continue;
+                            }
 
-                        if ((stats.flags & FileRecord_IsDir) != 0) {
-                            result.directoryInodes.push_back(static_cast<uint32_t>(ino));
-                        }
-                    }
-
-                    while (!result.failed &&
-                           !result.cancelled &&
-                           lastCompletedGroup < endGroup) {
-                        const uint64_t groupsDone =
-                            completedGroups.fetch_add(1, std::memory_order_relaxed) + 1;
-
-                        ++lastCompletedGroup;
-
-                        if (onProgress && ((groupsDone & 31u) == 0)) {
-                            const quint64 processed = std::min<quint64>(
+                            const uint64_t groupFirstInode =
+                                static_cast<uint64_t>(group) * inodesPerGroup + 1;
+                            const uint64_t groupFullEndInode = std::min<uint64_t>(
                                 totalInodes,
-                                groupsDone * static_cast<uint64_t>(inodesPerGroup)
+                                static_cast<uint64_t>(group + 1) * inodesPerGroup
+                            );
+                            const uint64_t groupLastInode = lastInitializedInodeInGroup(
+                                workerFs,
+                                group,
+                                inodesPerGroup,
+                                totalInodes,
+                                hasGroupCsum
                             );
 
-                            std::lock_guard lock(progressMutex);
-                            onProgress(Protocol::ScanProgress{
-                                .phase = QStringLiteral("Reading inode table"),
-                                .unit = QStringLiteral("slots"),
-                                .processed = processed,
-                                .total = totalInodes
-                            });
+                            if (groupLastInode < groupFirstInode) {
+                                scanPositioned = false;
+                                continue;
+                            }
+
+                            if (!scanPositioned) {
+                                retval = ext2fs_inode_scan_goto_blockgroup(scan, group);
+                                if (retval) {
+                                    result.failed = true;
+                                    result.errorMessage =
+                                        makeExt2Error("ext2fs_inode_scan_goto_blockgroup failed for ext4 inode scan worker", retval);
+                                    sharedAbort.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+                                scanPositioned = true;
+                            }
+
+                            while (!sharedAbort.load(std::memory_order_relaxed)) {
+                                retval = ext2fs_get_next_inode(scan, &ino, &inode);
+                                if (retval) {
+                                    result.failed = true;
+                                    result.errorMessage =
+                                        makeExt2Error("ext2fs_get_next_inode failed for ext4 inode scan worker", retval);
+                                    sharedAbort.store(true, std::memory_order_relaxed);
+                                    break;
+                                }
+
+                                if (ino == 0) {
+                                    scanPositioned = false;
+                                    break;
+                                }
+
+                                const uint64_t ino64 = static_cast<uint64_t>(ino);
+                                if (ino64 < groupFirstInode) {
+                                    continue;
+                                }
+                                if (ino64 > groupLastInode) {
+                                    scanPositioned = false;
+                                    break;
+                                }
+
+                                ++slotsChecked;
+                                if ((slotsChecked & (kInodeCancelCheckEvery - 1)) == 0) {
+                                    if (shouldCancel && shouldCancel()) {
+                                        result.cancelled = true;
+                                        sharedAbort.store(true, std::memory_order_relaxed);
+                                        break;
+                                    }
+                                }
+
+                                if (inode.i_links_count != 0) {
+                                    ++result.usedInodesSeen;
+
+                                    const FileStats stats = makeFileStats(inode);
+
+                                    result.inodeStats.push_back(InodeStatsEntry{
+                                        static_cast<uint32_t>(ino),
+                                        stats
+                                    });
+
+                                    if ((stats.flags & FileRecord_IsDir) != 0) {
+                                        result.directoryInodes.push_back(static_cast<uint32_t>(ino));
+                                    }
+                                }
+
+                                // Stop before reading past this group's initialized range.
+                                if (ino64 >= groupLastInode) {
+                                    if (groupLastInode < groupFullEndInode) {
+                                        scanPositioned = false;
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (!result.failed && !result.cancelled && !sharedAbort.load(std::memory_order_relaxed)) {
+                            chunkSpans[chunkIdx] = ChunkSpan{
+                                .workerIdx = workerIdx,
+                                .statsOffset = statsStart,
+                                .statsCount = result.inodeStats.size() - statsStart,
+                                .dirsOffset = dirsStart,
+                                .dirsCount = result.directoryInodes.size() - dirsStart
+                            };
+
+                            const uint64_t chunkGroups = static_cast<uint64_t>(endGroup - beginGroup);
+                            const uint64_t prevGroups =
+                                completedGroups.fetch_add(chunkGroups, std::memory_order_relaxed);
+                            const uint64_t groupsDone = prevGroups + chunkGroups;
+
+                            if (onProgress && ((prevGroups / 32u) != (groupsDone / 32u))) {
+                                const quint64 processed = std::min<quint64>(
+                                    totalInodes,
+                                    groupsDone * static_cast<uint64_t>(inodesPerGroup)
+                                );
+
+                                std::lock_guard lock(progressMutex);
+                                if (processed > lastReportedProcessed) {
+                                    lastReportedProcessed = processed;
+                                    onProgress(Protocol::ScanProgress{
+                                        .phase = QStringLiteral("Reading inode table"),
+                                        .unit = QStringLiteral("slots"),
+                                        .processed = processed,
+                                        .total = totalInodes
+                                    });
+                                }
+                            }
                         }
                     }
 
@@ -890,18 +1050,25 @@ namespace Ext4ScannerEngine {
             inodeStats.reserve(totalStats);
             directoryInodes.reserve(totalDirectories);
 
-            for (InodeStatsWorkerResult& result : workerResults) {
-                inodeStats.insert(
-                    inodeStats.end(),
-                    std::make_move_iterator(result.inodeStats.begin()),
-                    std::make_move_iterator(result.inodeStats.end())
-                );
-
-                directoryInodes.insert(
-                    directoryInodes.end(),
-                    std::make_move_iterator(result.directoryInodes.begin()),
-                    std::make_move_iterator(result.directoryInodes.end())
-                );
+            // Reassemble chunks in ascending block-group order so inodeStats and
+            // directoryInodes are already globally sorted without a final sort pass.
+            for (const ChunkSpan& span : chunkSpans) {
+                if (span.statsCount > 0) {
+                    const auto& src = workerResults[span.workerIdx].inodeStats;
+                    inodeStats.insert(
+                        inodeStats.end(),
+                        src.begin() + static_cast<std::ptrdiff_t>(span.statsOffset),
+                        src.begin() + static_cast<std::ptrdiff_t>(span.statsOffset + span.statsCount)
+                    );
+                }
+                if (span.dirsCount > 0) {
+                    const auto& src = workerResults[span.workerIdx].directoryInodes;
+                    directoryInodes.insert(
+                        directoryInodes.end(),
+                        src.begin() + static_cast<std::ptrdiff_t>(span.dirsOffset),
+                        src.begin() + static_cast<std::ptrdiff_t>(span.dirsOffset + span.dirsCount)
+                    );
+                }
             }
 
             if (counters) {
@@ -1662,6 +1829,7 @@ namespace Ext4ScannerEngine {
                     profileCounters
                 };
 
+                std::vector<char> dirBlockBuf(fs->blocksize);
                 uint64_t directoriesScanned = 0;
 
                 for (const uint32_t dirInode : directoryInodes) {
@@ -1696,7 +1864,7 @@ namespace Ext4ScannerEngine {
                         retval = ext2fs_dir_iterate2(fs,
                                                      dirInode,
                                                      0,
-                                                     nullptr,
+                                                     dirBlockBuf.data(),
                                                      dirCallback,
                                                      &ctx);
                     }
@@ -1730,9 +1898,9 @@ namespace Ext4ScannerEngine {
                     }
 
                     ++directoriesScanned;
-#ifdef KERYTHING_ENABLE_LOGGING
-                    counters.directoriesScanned = directoriesScanned;
-#endif
+                    if (profileCounters) {
+                        profileCounters->directoriesScanned = directoriesScanned;
+                    }
 
                     if (onProgress && ((directoriesScanned & (kProgressEvery - 1)) == 0)) {
                         onProgress(Protocol::ScanProgress{
@@ -1750,6 +1918,7 @@ namespace Ext4ScannerEngine {
 
                 std::mutex emitMutex;
                 std::mutex progressMutex;
+                uint64_t lastReportedDirectories = 0;
 
                 uint32_t globalStringPoolLength = stream.totalStringPoolLength;
 
@@ -1783,9 +1952,13 @@ namespace Ext4ScannerEngine {
                         workerStream.records.reserve(Ext4StreamState::kRecordsPerIpcChunk);
                         workerStream.stringPool.reserve(Ext4StreamState::kMaxIpcBufferSizeBytes);
 
-                        Ext4ScanCounters* workerCounter = &workerCounters[workerIdx];
+                        std::vector<char> dirBlockBuf(workerFs->blocksize);
+
+                        Ext4ScanCounters* workerCounter =
+                            profileCounters ? &workerCounters[workerIdx] : nullptr;
 #ifdef KERYTHING_ENABLE_LOGGING
-                        Ext4ScanTimings* workerTiming = &workerTimings[workerIdx];
+                        Ext4ScanTimings* workerTiming =
+                            profileTimings ? &workerTimings[workerIdx] : nullptr;
 #else
                         Ext4ScanTimings* workerTiming = nullptr;
 #endif
@@ -1815,22 +1988,21 @@ namespace Ext4ScannerEngine {
                                 break;
                             }
 
+                            if (shouldCancel && shouldCancel()) {
+                                sharedAbort.store(true, std::memory_order_relaxed);
+                                ctx.cancelled = true;
+                                break;
+                            }
+
                             const std::size_t end = std::min<std::size_t>(
                                 begin + kParallelDirectoryChunkSize,
                                 directoryInodes.size()
                             );
 
+                            uint64_t chunkDirsScanned = 0;
+
                             for (std::size_t i = begin; i < end; ++i) {
                                 if (sharedAbort.load(std::memory_order_relaxed)) {
-                                    break;
-                                }
-
-                                if (((directoriesScanned.load(std::memory_order_relaxed) &
-                                      (kDirectoryCancelCheckEvery - 1)) == 0) &&
-                                    shouldCancel &&
-                                    shouldCancel()) {
-                                    sharedAbort.store(true, std::memory_order_relaxed);
-                                    ctx.cancelled = true;
                                     break;
                                 }
 
@@ -1846,7 +2018,7 @@ namespace Ext4ScannerEngine {
                                     iterateResult = ext2fs_dir_iterate2(workerFs,
                                                                         directoryInodes[i],
                                                                         0,
-                                                                        nullptr,
+                                                                        dirBlockBuf.data(),
                                                                         dirCallback,
                                                                         &ctx);
                                 }
@@ -1866,19 +2038,28 @@ namespace Ext4ScannerEngine {
                                               << "\n";
                                 }
 
-                                const uint64_t scanned =
-                                    directoriesScanned.fetch_add(1, std::memory_order_relaxed) + 1;
+                                ++chunkDirsScanned;
+                                if (workerCounter) {
+                                    ++workerCounter->directoriesScanned;
+                                }
+                            }
 
-                                ++workerCounter->directoriesScanned;
+                            if (chunkDirsScanned > 0) {
+                                const uint64_t prev =
+                                    directoriesScanned.fetch_add(chunkDirsScanned, std::memory_order_relaxed);
+                                const uint64_t scanned = prev + chunkDirsScanned;
 
-                                if (onProgress && ((scanned & (kProgressEvery - 1)) == 0)) {
+                                if (onProgress && ((prev / kProgressEvery) != (scanned / kProgressEvery))) {
                                     std::lock_guard lock(progressMutex);
-                                    onProgress(Protocol::ScanProgress{
-                                        .phase = QStringLiteral("Scanning directories"),
-                                        .unit = QStringLiteral("directories"),
-                                        .processed = scanned,
-                                        .total = static_cast<quint64>(directoryInodes.size())
-                                    });
+                                    if (scanned > lastReportedDirectories) {
+                                        lastReportedDirectories = scanned;
+                                        onProgress(Protocol::ScanProgress{
+                                            .phase = QStringLiteral("Scanning directories"),
+                                            .unit = QStringLiteral("directories"),
+                                            .processed = scanned,
+                                            .total = static_cast<quint64>(directoryInodes.size())
+                                        });
+                                    }
                                 }
                             }
                         }
@@ -1907,19 +2088,18 @@ namespace Ext4ScannerEngine {
                     }
                 }
 
-#ifdef KERYTHING_ENABLE_LOGGING
-                counters.directoriesScanned = 0;
-#endif
-
-                for (const Ext4ScanCounters& workerCounter : workerCounters) {
-                    if (profileCounters) {
+                if (profileCounters) {
+                    profileCounters->directoriesScanned = 0;
+                    for (const Ext4ScanCounters& workerCounter : workerCounters) {
                         mergeCounters(*profileCounters, workerCounter);
                     }
                 }
 
 #ifdef KERYTHING_ENABLE_LOGGING
-                for (const Ext4ScanTimings& workerTiming : workerTimings) {
-                    mergeTimings(*profileTimings, workerTiming);
+                if (profileTimings) {
+                    for (const Ext4ScanTimings& workerTiming : workerTimings) {
+                        mergeTimings(*profileTimings, workerTiming);
+                    }
                 }
 #endif
 

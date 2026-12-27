@@ -41,61 +41,6 @@ ClientConnection::ClientConnection(
 
     connect(socket_, &QLocalSocket::disconnected,
             this, &ClientConnection::onDisconnected);
-
-    scannerWorker_ = new ScannerWorker(backpressure_);
-    scannerWorker_->moveToThread(&scanThread_);
-
-    connect(&scanThread_, &QThread::finished,
-            scannerWorker_, &QObject::deleteLater);
-
-    connect(scannerWorker_, &ScannerWorker::scanStarted,
-            this, [this](
-                quint32 requestId,
-                const QString& deviceId,
-                const QString& devNode,
-                const QString& fsType,
-                const QString& label,
-                const QStringList& mountPoints,
-                const QString& primaryMountPoint
-            ) {
-                sendScanStarted(
-                    requestId,
-                    deviceId,
-                    devNode,
-                    fsType,
-                    label,
-                    mountPoints,
-                    primaryMountPoint
-                );
-            });
-
-    connect(scannerWorker_, &ScannerWorker::scanProgress,
-            this, [this](quint32 requestId, const Protocol::ScanProgress& progress) {
-                sendScanProgress(requestId, progress);
-            });
-
-    connect(scannerWorker_, &ScannerWorker::scanChunkFrameReady,
-            this, &ClientConnection::onScanChunkFrameReady);
-
-    connect(scannerWorker_, &ScannerWorker::scanCompleted,
-            this, [this](quint32 requestId, const QString& deviceId, const QString& devNode, const QString& fsType) {
-                activeJobs_.remove(requestId);
-                sendScanCompleted(requestId, deviceId, devNode, fsType);
-            });
-
-    connect(scannerWorker_, &ScannerWorker::scanCancelled,
-            this, [this](quint32 requestId, const QString& deviceId) {
-                activeJobs_.remove(requestId);
-                sendScanCancelled(requestId, deviceId);
-            });
-
-    connect(scannerWorker_, &ScannerWorker::scanError,
-            this, [this](quint32 requestId, const QString& errorText) {
-                activeJobs_.remove(requestId);
-                sendError(requestId, errorText);
-            });
-
-    scanThread_.start();
 }
 
 ClientConnection::~ClientConnection()
@@ -103,13 +48,77 @@ ClientConnection::~ClientConnection()
     shuttingDown_ = true;
     cancelAllJobs(true);
 
-    scanThread_.quit();
-    scanThread_.wait();
-
     if (socket_) {
         socket_->disconnect(this);
         socket_->abort();
     }
+}
+
+void ClientConnection::onScanStarted(
+    quint32 requestId,
+    const QString& deviceId,
+    const QString& devNode,
+    const QString& fsType,
+    const QString& label,
+    const QStringList& mountPoints,
+    const QString& primaryMountPoint)
+{
+    if (shuttingDown_) {
+        return;
+    }
+
+    sendScanStarted(
+        requestId,
+        deviceId,
+        devNode,
+        fsType,
+        label,
+        mountPoints,
+        primaryMountPoint
+    );
+}
+
+void ClientConnection::onScanProgress(quint32 requestId, const Protocol::ScanProgress& progress)
+{
+    if (shuttingDown_) {
+        return;
+    }
+
+    sendScanProgress(requestId, progress);
+}
+
+void ClientConnection::onScanCompleted(
+    quint32 requestId,
+    const QString& deviceId,
+    const QString& devNode,
+    const QString& fsType)
+{
+    activeJobs_.remove(requestId);
+    if (shuttingDown_) {
+        return;
+    }
+
+    sendScanCompleted(requestId, deviceId, devNode, fsType);
+}
+
+void ClientConnection::onScanCancelled(quint32 requestId, const QString& deviceId)
+{
+    activeJobs_.remove(requestId);
+    if (shuttingDown_) {
+        return;
+    }
+
+    sendScanCancelled(requestId, deviceId);
+}
+
+void ClientConnection::onScanError(quint32 requestId, const QString& errorText)
+{
+    activeJobs_.remove(requestId);
+    if (shuttingDown_) {
+        return;
+    }
+
+    sendError(requestId, errorText);
 }
 
 void ClientConnection::onReadyRead()
@@ -293,10 +302,7 @@ void ClientConnection::handleScanDevice(quint32 requestId, const QByteArray& pay
 
     activeJobs_.insert(requestId, job);
 
-    // Run the scan in the worker thread.
-    QMetaObject::invokeMethod(scannerWorker_, [worker = scannerWorker_, job]() {
-        worker->startScan(job);
-    }, Qt::QueuedConnection);
+    Q_EMIT scanRequested(this, std::move(job), backpressure_);
 }
 
 void ClientConnection::handleCancelRequest(quint32 requestId)
@@ -317,6 +323,8 @@ void ClientConnection::handleCancelRequest(quint32 requestId)
     if (backpressure_) {
         backpressure_->cv.notify_all();
     }
+
+    Q_EMIT scanCancelRequested(this, requestId);
 }
 
 void ClientConnection::handleListKnownDevices(quint32 requestId)

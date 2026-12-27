@@ -4,6 +4,7 @@
 #include "BtrfsScannerEngine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstring>
 #include <fcntl.h>
@@ -12,12 +13,14 @@
 #include <functional>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 #include <unordered_map>
 #include <unordered_set>
@@ -145,8 +148,6 @@ namespace {
         std::vector<FileRecordNamespace> namespaces;
         std::vector<char> stringPool;
 
-        uint32_t totalStringPoolLength = 0;
-
         static constexpr uint32_t kTargetIpcBufferSizeMB = 4;
         static constexpr uint32_t kMaxIpcBufferSizeBytes =
             (kTargetIpcBufferSizeMB * 1024 * 1024) -
@@ -158,53 +159,67 @@ namespace {
             (sizeof(FileRecord) + sizeof(FileRecordNamespace));
 
         bool flush(
+            std::mutex& emitMutex,
+            uint32_t& globalStringPoolLength,
             const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
             const ScannerHelper::FileRecordNamespaceChunkCallback& onFileRecordNamespaceChunk,
             const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk)
         {
+            if (records.empty() && stringPool.empty()) {
+                return true;
+            }
+
+            std::vector<FileRecord> fileRecordChunk = std::move(records);
+            std::vector<FileRecordNamespace> namespaceChunk = std::move(namespaces);
+            std::vector<char> stringPoolChunk = std::move(stringPool);
+
+            records.clear();
+            namespaces.clear();
+            stringPool.clear();
+
+            records.reserve(kRecordsPerIpcChunk);
+            namespaces.reserve(kRecordsPerIpcChunk);
+            stringPool.reserve(kMaxIpcBufferSizeBytes);
+
+            std::lock_guard lock(emitMutex);
+
+            if (static_cast<uint64_t>(globalStringPoolLength) + stringPoolChunk.size() >
+                std::numeric_limits<uint32_t>::max()) {
+                return true;
+            }
+
+            const uint32_t globalBase = globalStringPoolLength;
+            for (FileRecord& record : fileRecordChunk) {
+                record.nameOffset += globalBase;
+            }
+            globalStringPoolLength += static_cast<uint32_t>(stringPoolChunk.size());
+
             /*
              * FileRecord and FileRecordNamespace chunks must remain aligned:
              * record N in the file-record chunk belongs to namespace sidecar N in
              * the namespace chunk. The GUI validates this after scan completion.
              */
-            if (!records.empty()) {
-                std::vector<FileRecord> fileRecordChunk = std::move(records);
-                std::vector<FileRecordNamespace> namespaceChunk = std::move(namespaces);
-
-                records.clear();
-                namespaces.clear();
-
-                records.reserve(kRecordsPerIpcChunk);
-                namespaces.reserve(kRecordsPerIpcChunk);
-
+            if (!fileRecordChunk.empty()) {
                 if (!onFileRecordChunk(fileRecordChunk)) {
+#ifdef KERYTHING_ENABLE_LOGGING
                     std::cerr << "[BtrfsScannerEngine] scan aborted by file record receiver\n";
+#endif
                     return false;
                 }
 
                 if (!onFileRecordNamespaceChunk(namespaceChunk)) {
+#ifdef KERYTHING_ENABLE_LOGGING
                     std::cerr << "[BtrfsScannerEngine] scan aborted by namespace receiver\n";
+#endif
                     return false;
                 }
             }
 
-            if (!stringPool.empty()) {
-                std::vector<char> stringPoolChunk = std::move(stringPool);
-
-                /*
-                 * FileRecord::nameOffset is an absolute offset in the complete
-                 * string pool, not an offset relative to the current IPC chunk.
-                 * totalStringPoolLength tracks the number of string bytes already
-                 * flushed so newly emitted records can point to the final combined
-                 * pool after the GUI appends all chunks together.
-                 */
-                totalStringPoolLength += static_cast<uint32_t>(stringPoolChunk.size());
-
-                stringPool.clear();
-                stringPool.reserve(kMaxIpcBufferSizeBytes);
-
+            if (!stringPoolChunk.empty()) {
                 if (!onStringPoolChunk(stringPoolChunk)) {
+#ifdef KERYTHING_ENABLE_LOGGING
                     std::cerr << "[BtrfsScannerEngine] scan aborted by string pool receiver\n";
+#endif
                     return false;
                 }
             }
@@ -221,15 +236,12 @@ namespace {
             quint64 size,
             qint64 modificationTime,
             quint8 flags,
+            std::mutex& emitMutex,
+            uint32_t& globalStringPoolLength,
             const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
             const ScannerHelper::FileRecordNamespaceChunkCallback& onFileRecordNamespaceChunk,
             const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk)
         {
-            /*
-             * FileRecord stores name length in a quint16. Extremely long names are
-             * not expected on normal Linux filesystems, but skipping is safer than
-             * truncating because truncation would create misleading search results.
-             */
             if (name.size() > std::numeric_limits<quint16>::max()) {
                 return true;
             }
@@ -237,6 +249,8 @@ namespace {
             if (records.size() >= kRecordsPerIpcChunk ||
                 stringPool.size() + name.size() >= kMaxIpcBufferSizeBytes) {
                 if (!flush(
+                        emitMutex,
+                        globalStringPoolLength,
                         onFileRecordChunk,
                         onFileRecordNamespaceChunk,
                         onStringPoolChunk)) {
@@ -250,16 +264,10 @@ namespace {
             record.parentRecordIdx = 0xFFFFFFFF;
             record.size = size;
             record.modificationTime = modificationTime;
-            record.nameOffset = totalStringPoolLength + static_cast<uint32_t>(stringPool.size());
+            record.nameOffset = static_cast<uint32_t>(stringPool.size());
             record.nameLen = static_cast<quint16>(name.size());
             record.flags = flags;
 
-            /*
-             * Btrfs inode/object ids are root-local. Two subvolumes may both have
-             * object id 12345, and they are different filesystem objects. The normal
-             * FileRecord fields keep the object ids; this sidecar provides the Btrfs
-             * root/subvolume namespace for the record and its parent.
-             */
             FileRecordNamespace namespaceEntry{};
             namespaceEntry.fsNamespace = rootId;
             namespaceEntry.parentFsNamespace = parentRootId;
@@ -270,6 +278,26 @@ namespace {
 
             return true;
         }
+    };
+
+    /*
+     * Compact production representation of one Btrfs root/subvolume.
+     *
+     * Avoids per-entry QString allocations, std::unordered_map node overhead,
+     * DirEntryKey hash-set deduplication, and debug-only pointer indexes.
+     */
+    struct CompactDirEntry {
+        quint64 parentInode = 0;
+        quint64 childInode = 0;
+        uint32_t nameOffset = 0;
+        uint16_t nameLen = 0;
+        quint8 btrfsType = 0;
+    };
+
+    struct CompactRootData {
+        std::vector<InodeInfo> inodes;
+        std::vector<CompactDirEntry> entries;
+        std::vector<char> nameArena;
     };
 
     /*
@@ -741,7 +769,8 @@ namespace {
          * guard, non-inode payloads such as extent data can be misread as inode
          * structs, producing nonsense sizes/timestamps.
          */
-        static constexpr std::size_t BufferSize = 1024 * 1024;
+        static constexpr std::size_t BufferSize = 4 * 1024 * 1024;
+        static constexpr quint32 kCancelCheckMask = 1023u;
 
         std::vector<char> buffer(sizeof(btrfs_ioctl_search_args_v2) + BufferSize);
         auto* args = reinterpret_cast<btrfs_ioctl_search_args_v2*>(buffer.data());
@@ -756,18 +785,25 @@ namespace {
         key.min_type = minType;
         key.max_type = maxType;
         key.min_offset = 0;
-        key.max_offset = static_cast<quint64>(-1);
+        key.max_offset = std::numeric_limits<quint64>::max();
         key.min_transid = 0;
-        key.max_transid = static_cast<quint64>(-1);
-        key.nr_items = 4096;
+        key.max_transid = std::numeric_limits<quint64>::max();
+        key.nr_items = std::numeric_limits<quint32>::max();
 
         while (true) {
             if (shouldCancel && shouldCancel()) {
                 return false;
             }
 
+            args->buf_size = BufferSize;
+            key.nr_items = std::numeric_limits<quint32>::max();
+
             const int rc = ::ioctl(fd, BTRFS_IOC_TREE_SEARCH_V2, args);
             if (rc != 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+
                 if (errorOut) {
                     *errorOut = errnoText("BTRFS_IOC_TREE_SEARCH_V2 failed");
                 }
@@ -779,40 +815,36 @@ namespace {
                 return true;
             }
 
-            char* itemPtr = reinterpret_cast<char*>(args->buf);
+            const char* const bufStart = reinterpret_cast<const char*>(args->buf);
+            const char* const bufEnd = bufStart + BufferSize;
+            const char* itemPtr = bufStart;
             btrfs_ioctl_search_header lastHeader{};
+            bool sawHeader = false;
 
             for (quint32 i = 0; i < key.nr_items; ++i) {
-                if (shouldCancel && shouldCancel()) {
+                if ((i & kCancelCheckMask) == 0 && shouldCancel && shouldCancel()) {
                     return false;
                 }
 
-                /*
-                 * Each returned item is:
-                 *
-                 *   btrfs_ioctl_search_header
-                 *   payload bytes of length header.len
-                 *
-                 * The payload type is determined solely by header.type. Never parse
-                 * itemPtr as a specific Btrfs struct until header.type/header.len have
-                 * been validated by this helper and by the caller.
-                 */
+                if (static_cast<std::size_t>(bufEnd - itemPtr) < sizeof(btrfs_ioctl_search_header)) {
+                    break;
+                }
+
                 const auto header = readUnaligned<btrfs_ioctl_search_header>(itemPtr);
                 itemPtr += sizeof(btrfs_ioctl_search_header);
 
-                /*
-                 * Defensive type/range filter.
-                 *
-                 * This is intentionally silent: out-of-range keys are expected during
-                 * broad object-id scans. The caller asked for a logical range, so only
-                 * items inside that range may be passed to onItem.
-                 */
+                if (header.len > static_cast<std::size_t>(bufEnd - itemPtr)) {
+                    break;
+                }
+
+                lastHeader = header;
+                sawHeader = true;
+
                 if (header.objectid < minObjectId ||
                     header.objectid > maxObjectId ||
                     header.type < minType ||
                     header.type > maxType) {
                     itemPtr += header.len;
-                    lastHeader = header;
                     continue;
                 }
 
@@ -821,42 +853,221 @@ namespace {
                 }
 
                 itemPtr += header.len;
-                lastHeader = header;
             }
 
-            if (lastHeader.objectid == static_cast<quint64>(-1) &&
-                lastHeader.type == static_cast<quint32>(-1) &&
-                lastHeader.offset == static_cast<quint64>(-1)) {
+            if (!sawHeader) {
+                return true;
+            }
+
+            if (lastHeader.objectid > maxObjectId) {
                 return true;
             }
 
             /*
-             * Continue after the last key returned by the previous ioctl call.
+             * Advance lexicographically past lastHeader without uint64_t wraparound.
              *
-             * Because Btrfs keys are ordered as (objectid, type, offset), incrementing
-             * offset is normally enough. If offset overflows, advance type; if type
-             * moves beyond the caller's maximum type, wrap type back to the requested
-             * minimum and advance objectid.
+             * When lastHeader.type > maxType (e.g., BTRFS_EXTENT_DATA_KEY = 108
+             * while scanning [INODE_ITEM=1, DIR_INDEX=96]), no further items for
+             * lastHeader.objectid can match [minType, maxType], so jump straight
+             * to (lastHeader.objectid + 1, minType, 0).
              */
-            key.min_objectid = lastHeader.objectid;
-            key.min_type = lastHeader.type;
-            key.min_offset = lastHeader.offset + 1;
-
-            if (key.min_offset == 0) {
-                ++key.min_type;
-                if (key.min_type > key.max_type) {
-                    key.min_type = minType;
-                    ++key.min_objectid;
+            if (lastHeader.type > maxType) {
+                if (lastHeader.objectid == std::numeric_limits<quint64>::max() ||
+                    lastHeader.objectid >= maxObjectId) {
+                    return true;
                 }
+                key.min_objectid = lastHeader.objectid + 1;
+                key.min_type = minType;
+                key.min_offset = 0;
+            } else if (lastHeader.type < minType) {
+                key.min_objectid = lastHeader.objectid;
+                key.min_type = minType;
+                key.min_offset = 0;
+            } else if (lastHeader.offset == std::numeric_limits<quint64>::max()) {
+                if (lastHeader.type >= maxType) {
+                    if (lastHeader.objectid == std::numeric_limits<quint64>::max() ||
+                        lastHeader.objectid >= maxObjectId) {
+                        return true;
+                    }
+                    key.min_objectid = lastHeader.objectid + 1;
+                    key.min_type = minType;
+                    key.min_offset = 0;
+                } else {
+                    key.min_objectid = lastHeader.objectid;
+                    key.min_type = lastHeader.type + 1;
+                    key.min_offset = 0;
+                }
+            } else {
+                key.min_objectid = lastHeader.objectid;
+                key.min_type = lastHeader.type;
+                key.min_offset = lastHeader.offset + 1;
             }
-
-            /*
-             * The kernel overwrites nr_items with the number of items actually
-             * returned. Reset it before the next ioctl call to request another full
-             * batch.
-             */
-            key.nr_items = 4096;
         }
+    }
+
+    bool scanRootCompact(
+        int fd,
+        quint64 rootId,
+        CompactRootData& out,
+        const ScannerHelper::CancelCallback& shouldCancel,
+        QString* errorOut)
+    {
+        bool inodesSorted = true;
+
+        const bool ok = treeSearch(
+            fd,
+            rootId,
+            0,
+            std::numeric_limits<quint64>::max(),
+            BTRFS_INODE_ITEM_KEY,
+            BTRFS_DIR_INDEX_KEY,
+            [rootId, &out, &inodesSorted](const btrfs_ioctl_search_header& header, const char* data) {
+                if (header.type == BTRFS_INODE_ITEM_KEY) {
+                    if (header.offset != 0 || header.len != sizeof(btrfs_inode_item)) {
+                        return true;
+                    }
+
+                    const auto item = readUnaligned<btrfs_inode_item>(data);
+
+                    InodeInfo info;
+                    info.inode = header.objectid;
+                    info.size = item.size;
+                    info.modificationTime = btrfsTimeToUnixSeconds(item.mtime);
+                    info.flags = flagsFromMode(item.mode);
+                    info.present = true;
+
+                    if (!out.inodes.empty()) {
+                        const quint64 prev = out.inodes.back().inode;
+                        if (info.inode == prev) {
+                            out.inodes.back() = info;
+                            return true;
+                        }
+                        if (info.inode < prev) {
+                            inodesSorted = false;
+                        }
+                    }
+
+                    out.inodes.push_back(info);
+                    return true;
+                }
+
+                if (header.type != BTRFS_DIR_INDEX_KEY) {
+                    return true;
+                }
+
+                std::size_t offset = 0;
+                while (offset < header.len) {
+                    if (header.len - offset < sizeof(btrfs_dir_item)) {
+                        break;
+                    }
+
+                    const auto item = readUnaligned<btrfs_dir_item>(data + offset);
+
+                    const std::size_t nameOffset = offset + sizeof(btrfs_dir_item);
+                    const std::size_t nameLength = item.name_len;
+                    const std::size_t dataOffset = nameOffset + nameLength;
+                    const std::size_t dataLength = item.data_len;
+                    const std::size_t nextOffset = dataOffset + dataLength;
+
+                    if (nameOffset > header.len ||
+                        dataOffset > header.len ||
+                        nextOffset > header.len ||
+                        nextOffset <= offset) {
+                        break;
+                    }
+
+                    offset = nextOffset;
+
+                    if (nameLength == 0) {
+                        continue;
+                    }
+
+                    const char* namePtr = data + nameOffset;
+                    if ((nameLength == 1 && namePtr[0] == '.') ||
+                        (nameLength == 2 && namePtr[0] == '.' && namePtr[1] == '.')) {
+                        continue;
+                    }
+
+                    // Production scans never emit subvolume boundary entries;
+                    // mounted child subvolumes are scanned as their own roots.
+                    if (item.location.type == BTRFS_ROOT_ITEM_KEY) {
+#ifdef KERYTHING_ENABLE_LOGGING
+                        std::cerr << "[BtrfsScannerEngine] skipping subvolume boundary record"
+                                  << " parentRootId=" << rootId
+                                  << " childRootId=" << item.location.objectid
+                                  << " parentInode=" << header.objectid
+                                  << " name=" << std::string_view(namePtr, nameLength)
+                                  << "\n";
+#else
+                        Q_UNUSED(rootId);
+#endif
+                        continue;
+                    }
+
+                    if (out.nameArena.size() + nameLength > std::numeric_limits<uint32_t>::max()) {
+                        continue;
+                    }
+
+                    const uint32_t arenaOffset = static_cast<uint32_t>(out.nameArena.size());
+                    out.nameArena.insert(out.nameArena.end(), namePtr, namePtr + nameLength);
+
+                    out.entries.push_back(CompactDirEntry{
+                        .parentInode = header.objectid,
+                        .childInode = item.location.objectid,
+                        .nameOffset = arenaOffset,
+                        .nameLen = static_cast<uint16_t>(nameLength),
+                        .btrfsType = item.type
+                    });
+                }
+
+                return true;
+            },
+            shouldCancel,
+            errorOut
+        );
+
+        if (!ok) {
+            return false;
+        }
+
+        if (!inodesSorted) {
+            std::stable_sort(
+                out.inodes.begin(),
+                out.inodes.end(),
+                [](const InodeInfo& lhs, const InodeInfo& rhs) {
+                    return lhs.inode < rhs.inode;
+                }
+            );
+            // Keep the last entry for duplicate inode IDs if any existed.
+            std::size_t write = 0;
+            for (std::size_t i = 0; i < out.inodes.size(); ++i) {
+                if (i + 1 < out.inodes.size() && out.inodes[i].inode == out.inodes[i + 1].inode) {
+                    continue;
+                }
+                out.inodes[write++] = out.inodes[i];
+            }
+            out.inodes.resize(write);
+        }
+
+        return true;
+    }
+
+    const InodeInfo* findCompactInode(const std::vector<InodeInfo>& inodes, quint64 inode) noexcept
+    {
+        const auto it = std::lower_bound(
+            inodes.begin(),
+            inodes.end(),
+            inode,
+            [](const InodeInfo& info, quint64 value) {
+                return info.inode < value;
+            }
+        );
+
+        if (it == inodes.end() || it->inode != inode) {
+            return nullptr;
+        }
+
+        return &*it;
     }
 
     bool scanInodeItems(
@@ -1355,15 +1566,15 @@ namespace {
         return normalized.split(QLatin1Char('/'), Qt::SkipEmptyParts).size();
     }
 
-    bool rootIsBetterSyntheticRootAnchor(
-        const RootScanState& candidate,
-        const RootScanState& currentBest)
+    bool mountedRootIsBetterSyntheticAnchor(
+        const MountedRoot& candidate,
+        const MountedRoot& currentBest)
     {
         const QString candidateMountPoint =
-            normalizedMountPoint(candidate.mountedRoot.mountPoint);
+            normalizedMountPoint(candidate.mountPoint);
 
         const QString currentBestMountPoint =
-            normalizedMountPoint(currentBest.mountedRoot.mountPoint);
+            normalizedMountPoint(currentBest.mountPoint);
 
         const int candidateMountDepth = pathComponentCount(candidateMountPoint);
         const int currentBestMountDepth = pathComponentCount(currentBestMountPoint);
@@ -1373,10 +1584,10 @@ namespace {
         }
 
         const QString candidateSubvolumePath =
-            normalizedSubvolumePath(candidate.mountedRoot.subvolPath);
+            normalizedSubvolumePath(candidate.subvolPath);
 
         const QString currentBestSubvolumePath =
-            normalizedSubvolumePath(currentBest.mountedRoot.subvolPath);
+            normalizedSubvolumePath(currentBest.subvolPath);
 
         const int candidateSubvolumeDepth =
             subvolumePathComponentCount(candidateSubvolumePath);
@@ -1396,27 +1607,23 @@ namespace {
             return candidateMountPoint < currentBestMountPoint;
         }
 
-        return candidate.mountedRoot.rootId < currentBest.mountedRoot.rootId;
+        return candidate.rootId < currentBest.rootId;
     }
 
-    std::unordered_set<quint64> syntheticRootIdsToKeep(const std::vector<RootScanState>& roots)
+    quint64 selectSyntheticAnchorRootId(const std::vector<MountedRoot>& roots)
     {
-        std::unordered_set<quint64> out;
-
         if (roots.empty()) {
-            return out;
+            return 0;
         }
 
-        const RootScanState* bestRoot = &roots.front();
-
-        for (const RootScanState& root : roots) {
-            if (rootIsBetterSyntheticRootAnchor(root, *bestRoot)) {
+        const MountedRoot* bestRoot = &roots.front();
+        for (const MountedRoot& root : roots) {
+            if (mountedRootIsBetterSyntheticAnchor(root, *bestRoot)) {
                 bestRoot = &root;
             }
         }
 
-        out.insert(bestRoot->mountedRoot.rootId);
-        return out;
+        return bestRoot->rootId;
     }
 }
 
@@ -1428,29 +1635,14 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
     const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk,
     const ScannerHelper::ErrorCallback& onError,
     const ScannerHelper::CancelCallback& shouldCancel,
-    const ScannerHelper::ProgressCallback& onProgress)
+    const ScannerHelper::ProgressCallback& onProgress,
+    const ScanOptions& options)
 {
-    /*
-     * Production Btrfs scan flow:
-     *
-     *   1. Resolve selected VFS mount points to mounted Btrfs roots/subvolumes.
-     *   2. Open one Btrfs mount point to obtain an ioctl-capable fd.
-     *   3. For each mounted root:
-     *        a. scan inode items into root-local metadata map
-     *        b. scan directory index items into root-local name/parent entries
-     *   4. Stream synthetic root records and directory-entry records into the
-     *      normal Kerything FileRecord pipeline.
-     *
-     * Btrfs-specific identity is preserved by FileRecordNamespace sidecars:
-     *
-     *   FileRecord::fsIndex         = Btrfs objectid/inode
-     *   FileRecordNamespace::fsNamespace = Btrfs root/subvolume id
-     */
     if (shouldCancel && shouldCancel()) {
         return false;
     }
 
-    const std::vector<MountedRoot> mountedRoots =
+    std::vector<MountedRoot> mountedRoots =
         mountedBtrfsRootsForMountPoints(mountPoints);
 
     if (mountedRoots.empty()) {
@@ -1461,16 +1653,26 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
         return false;
     }
 
+    // Select the synthetic root anchor across all mounted views before
+    // deduplicating by rootId so bind-mounted subvolumes are only scanned once.
+    const quint64 anchorRootId = selectSyntheticAnchorRootId(mountedRoots);
+
+    mountedRoots.erase(
+        std::unique(
+            mountedRoots.begin(),
+            mountedRoots.end(),
+            [](const MountedRoot& lhs, const MountedRoot& rhs) {
+                return lhs.rootId == rhs.rootId;
+            }
+        ),
+        mountedRoots.end()
+    );
+
     UniqueFd fd(::open(
         mountedRoots.front().mountPoint.toLocal8Bit().constData(),
         O_RDONLY | O_DIRECTORY | O_CLOEXEC
     ));
 
-    /*
-     * BTRFS_IOC_TREE_SEARCH_V2 works through an fd on the mounted Btrfs filesystem.
-     * It does not need a separate fd per subvolume; the tree_id in the search key
-     * selects which Btrfs root/subvolume tree to search.
-     */
     if (!fd.valid()) {
         if (onError) {
             onError(errnoText("Failed to open Btrfs mount point"));
@@ -1479,326 +1681,221 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
         return false;
     }
 
-    std::unordered_set<quint64> mountedRootIds;
-    mountedRootIds.reserve(mountedRoots.size());
-
-    /*
-     * Fast lookup used when a directory entry crosses a subvolume boundary.
-     * We only keep such boundary entries if the target root is also selected for
-     * this scan.
-     */
-    for (const MountedRoot& root : mountedRoots) {
-        mountedRootIds.insert(root.rootId);
-    }
-
-    DebugScanOptions options;
-    options.printMountTable = false;
-    options.printRecords = false;
-    options.printSummary = false;
-
-    /*
-     * Phase 1 policy:
-     * only cross into subvolume roots that are also mounted/selected for this scan.
-     *
-     * This avoids silently indexing hidden/unmounted subvolumes that the GUI cannot
-     * yet expand to a stable visible mount path.
-     */
-    options.skipUnmountedSubvolumeBoundaries = true;
-
-    std::vector<RootScanState> rootStates;
-    rootStates.reserve(mountedRoots.size());
-
     if (onProgress) {
         onProgress(Protocol::ScanProgress{
-            .phase = QStringLiteral("Reading Btrfs roots"),
-            .unit = QStringLiteral("roots"),
-            .processed = 0,
-            .total = static_cast<quint64>(mountedRoots.size())
-        });
-    }
-
-    quint64 rootsProcessed = 0;
-
-    for (const MountedRoot& mountedRoot : mountedRoots) {
-        if (shouldCancel && shouldCancel()) {
-            return false;
-        }
-
-        /*
-         * Scan this root/subvolume in isolation. Object ids read during these two
-         * passes are meaningful only inside mountedRoot.rootId.
-         */
-        RootScanState state;
-        state.mountedRoot = mountedRoot;
-
-        QString errorText;
-        if (!scanInodeItems(fd.fd, state, shouldCancel, &errorText)) {
-            if (shouldCancel && shouldCancel()) {
-                return false;
-            }
-
-            if (onError) {
-                onError(QStringLiteral("Btrfs inode scan failed for rootId=%1: %2")
-                    .arg(state.mountedRoot.rootId)
-                    .arg(errorText));
-            }
-
-            return false;
-        }
-
-        if (!scanDirectoryIndexItems(
-                fd.fd,
-                state,
-                mountedRootIds,
-                options,
-                shouldCancel,
-                &errorText)) {
-            if (shouldCancel && shouldCancel()) {
-                return false;
-            }
-
-            if (onError) {
-                onError(QStringLiteral("Btrfs directory scan failed for rootId=%1: %2")
-                    .arg(state.mountedRoot.rootId)
-                    .arg(errorText));
-            }
-
-            return false;
-        }
-
-        /*
-         * Build debug/path helper indexes while state.entries is still stable.
-         * These indexes store pointers into state.entries, so they must be rebuilt
-         * after all entries have been pushed and before the state is moved into
-         * rootStates.
-         */
-        buildEntryIndexes(state);
-        rootStates.push_back(std::move(state));
-
-        ++rootsProcessed;
-
-        if (onProgress) {
-            onProgress(Protocol::ScanProgress{
-                .phase = QStringLiteral("Reading Btrfs roots"),
-                .unit = QStringLiteral("roots"),
-                .processed = rootsProcessed,
-                .total = static_cast<quint64>(mountedRoots.size())
-            });
-        }
-    }
-
-    BtrfsStreamState stream;
-    stream.records.reserve(BtrfsStreamState::kRecordsPerIpcChunk);
-    stream.namespaces.reserve(BtrfsStreamState::kRecordsPerIpcChunk);
-    stream.stringPool.reserve(BtrfsStreamState::kMaxIpcBufferSizeBytes);
-
-    /*
-     * Progress estimate: one emitted root record for the chosen mounted-root anchor,
-     * plus one record per streamable directory entry. Subvolume boundary entries are
-     * excluded because mounted child subvolumes are scanned as separate roots.
-     */
-    const std::unordered_set<quint64> syntheticRootsToKeep =
-        syntheticRootIdsToKeep(rootStates);
-
-    std::size_t estimatedEntryCount = 0;
-    std::size_t estimatedSyntheticRootCount = 0;
-
-    for (const RootScanState& root : rootStates) {
-        if (syntheticRootsToKeep.contains(root.mountedRoot.rootId)) {
-            ++estimatedSyntheticRootCount;
-        }
-
-        estimatedEntryCount += std::count_if(
-            root.entries.begin(),
-            root.entries.end(),
-            [](const DirEntry& entry) {
-                return !isSubvolumeBoundaryEntry(entry);
-            }
-        );
-    }
-
-    if (onProgress) {
-        onProgress(Protocol::ScanProgress{
-            .phase = QStringLiteral("Streaming Btrfs records"),
+            .phase = QStringLiteral("Scanning Btrfs"),
             .unit = QStringLiteral("records"),
             .processed = 0,
-            .total = static_cast<quint64>(estimatedEntryCount + estimatedSyntheticRootCount)
+            .total = 0
         });
     }
 
-    quint64 recordsStreamed = 0;
+    std::mutex emitMutex;
+    std::mutex progressMutex;
+    std::mutex errorMutex;
+    uint32_t globalStringPoolLength = 0;
+    quint64 lastReportedRecords = 0;
+    std::atomic_uint64_t totalRecordsStreamed{0};
+    std::atomic_size_t nextRootIndex{0};
+    std::atomic_bool sharedAbort{false};
+    QString firstError;
 
-    for (const RootScanState& root : rootStates) {
-        if (shouldCancel && shouldCancel()) {
-            return false;
-        }
+    const auto workerShouldCancel = [&]() -> bool {
+        return sharedAbort.load(std::memory_order_relaxed) ||
+               (shouldCancel && shouldCancel());
+    };
 
-        quint64 rootSize = 0;
-        qint64 rootModificationTime = 0;
-        quint8 rootFlags = FileRecord_IsDir;
+    const std::size_t maxWorkers = options.deviceIsRotational
+        ? 1u
+        : std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1u, 4u);
+    const std::size_t workerCount = std::min<std::size_t>(mountedRoots.size(), maxWorkers);
 
-        /*
-         * BTRFS_FIRST_FREE_OBJECTID is the conventional object id for a Btrfs root
-         * directory. Use its inode item metadata for the synthetic namespace root
-         * record when available.
-         */
-        const auto rootInodeIt = root.inodes.find(BTRFS_FIRST_FREE_OBJECTID);
-        if (rootInodeIt != root.inodes.end()) {
-            rootSize = rootInodeIt->second.size;
-            rootModificationTime = rootInodeIt->second.modificationTime;
-            rootFlags = rootInodeIt->second.flags | FileRecord_IsDir;
-        }
+    auto runWorker = [&]() {
+        BtrfsStreamState stream;
+        stream.records.reserve(BtrfsStreamState::kRecordsPerIpcChunk);
+        stream.namespaces.reserve(BtrfsStreamState::kRecordsPerIpcChunk);
+        stream.stringPool.reserve(BtrfsStreamState::kMaxIpcBufferSizeBytes);
 
-        /*
-         * Emit an empty-name root record only for the selected scan anchor.
-         *
-         * This keeps one useful openable/searchable root for the mounted Btrfs
-         * filesystem, such as "/" or "/mnt/cachyos", without producing one
-         * empty-name result per mounted subvolume.
-         */
-        if (syntheticRootsToKeep.contains(root.mountedRoot.rootId)) {
-            if (!stream.addRecord(
-                    root.mountedRoot.rootId,
-                    BTRFS_FIRST_FREE_OBJECTID,
-                    root.mountedRoot.rootId,
-                    BTRFS_FIRST_FREE_OBJECTID,
-                    std::string_view{},
-                    rootSize,
-                    rootModificationTime,
-                    rootFlags,
-                    onFileRecordChunk,
-                    onFileRecordNamespaceChunk,
-                    onStringPoolChunk)) {
-                return false;
+        while (!sharedAbort.load(std::memory_order_relaxed)) {
+            const std::size_t idx = nextRootIndex.fetch_add(1, std::memory_order_relaxed);
+            if (idx >= mountedRoots.size()) {
+                break;
             }
 
-            ++recordsStreamed;
-        }
-
-        for (const DirEntry& entry : root.entries) {
             if (shouldCancel && shouldCancel()) {
-                return false;
+                sharedAbort.store(true, std::memory_order_relaxed);
+                break;
             }
 
-            /*
-             * Do not emit Btrfs subvolume boundary entries as normal search
-             * results.
-             *
-             * A boundary entry is a directory-like name in one root whose location
-             * points to another Btrfs root/subvolume. If that child subvolume is
-             * mounted and selected, it is scanned separately and represented by its
-             * own synthetic root record with an empty name.
-             *
-             * Emitting the boundary entry itself would create fake paths such as:
-             *
-             *   /mnt/cachyos/@
-             *   /mnt/cachyos/home/@home
-             *   /mnt/cachyos/var/cache/@cache
-             *
-             * which do not exist in the mounted VFS view.
-             */
-            if (isSubvolumeBoundaryEntry(entry)) {
-#ifdef KERYTHING_ENABLE_LOGGING
-                std::cerr << "[BtrfsScannerEngine] skipping subvolume boundary record"
-                          << " parentRootId=" << entry.rootId
-                          << " childRootId=" << entry.childRootId
-                          << " parentInode=" << entry.parentInode
-                          << " childInode=" << entry.childInode
-                          << " name=" << entry.name.toStdString()
-                          << "\n";
-#endif
-                continue;
+            const MountedRoot& mountedRoot = mountedRoots[idx];
+            const quint64 rootId = mountedRoot.rootId;
+
+            CompactRootData rootData;
+            QString errorText;
+            if (!scanRootCompact(fd.fd, rootId, rootData, workerShouldCancel, &errorText)) {
+                if (!workerShouldCancel()) {
+                    std::lock_guard lock(errorMutex);
+                    if (firstError.isEmpty()) {
+                        firstError = QStringLiteral("Btrfs scan failed for rootId=%1: %2")
+                            .arg(rootId)
+                            .arg(errorText);
+                    }
+                }
+                sharedAbort.store(true, std::memory_order_relaxed);
+                break;
             }
 
-            const RootScanState* childRoot =
-                findRootStateById(rootStates, entry.childRootId);
+            quint64 localStreamed = 0;
 
-            const InodeInfo* inodeInfo = nullptr;
-            if (childRoot) {
-                const auto inodeIt = childRoot->inodes.find(entry.childInode);
-                if (inodeIt != childRoot->inodes.end()) {
-                    inodeInfo = &inodeIt->second;
+            if (rootId == anchorRootId) {
+                quint64 rootSize = 0;
+                qint64 rootModificationTime = 0;
+                quint8 rootFlags = FileRecord_IsDir;
+
+                if (const InodeInfo* rootInode = findCompactInode(rootData.inodes, BTRFS_FIRST_FREE_OBJECTID)) {
+                    rootSize = rootInode->size;
+                    rootModificationTime = rootInode->modificationTime;
+                    rootFlags = rootInode->flags | FileRecord_IsDir;
+                }
+
+                if (!stream.addRecord(
+                        rootId,
+                        BTRFS_FIRST_FREE_OBJECTID,
+                        rootId,
+                        BTRFS_FIRST_FREE_OBJECTID,
+                        std::string_view{},
+                        rootSize,
+                        rootModificationTime,
+                        rootFlags,
+                        emitMutex,
+                        globalStringPoolLength,
+                        onFileRecordChunk,
+                        onFileRecordNamespaceChunk,
+                        onStringPoolChunk)) {
+                    sharedAbort.store(true, std::memory_order_relaxed);
+                    break;
+                }
+
+                ++localStreamed;
+            }
+
+            static constexpr quint32 kStreamCancelMask = 1023u;
+            for (std::size_t i = 0; i < rootData.entries.size(); ++i) {
+                if ((i & kStreamCancelMask) == 0 && workerShouldCancel()) {
+                    sharedAbort.store(true, std::memory_order_relaxed);
+                    break;
+                }
+
+                const CompactDirEntry& entry = rootData.entries[i];
+                const InodeInfo* inodeInfo = findCompactInode(rootData.inodes, entry.childInode);
+
+                quint64 size = 0;
+                qint64 modificationTime = 0;
+                quint8 flags = 0;
+
+                if (inodeInfo) {
+                    size = inodeInfo->size;
+                    modificationTime = inodeInfo->modificationTime;
+                    flags = inodeInfo->flags;
+                } else {
+                    if (isDirectoryFromBtrfsDirType(entry.btrfsType)) {
+                        flags |= FileRecord_IsDir;
+                    }
+                    if (isSymlinkFromBtrfsDirType(entry.btrfsType)) {
+                        flags |= FileRecord_IsSymlink;
+                    }
+                }
+
+                const std::string_view nameView(
+                    rootData.nameArena.data() + entry.nameOffset,
+                    entry.nameLen
+                );
+
+                if (!stream.addRecord(
+                        rootId,
+                        entry.childInode,
+                        rootId,
+                        entry.parentInode,
+                        nameView,
+                        size,
+                        modificationTime,
+                        flags,
+                        emitMutex,
+                        globalStringPoolLength,
+                        onFileRecordChunk,
+                        onFileRecordNamespaceChunk,
+                        onStringPoolChunk)) {
+                    sharedAbort.store(true, std::memory_order_relaxed);
+                    break;
+                }
+
+                ++localStreamed;
+
+                if ((localStreamed & 4095ULL) == 0) {
+                    const quint64 now =
+                        totalRecordsStreamed.fetch_add(4096ULL, std::memory_order_relaxed) + 4096ULL;
+                    localStreamed -= 4096ULL;
+
+                    if (onProgress) {
+                        std::lock_guard lock(progressMutex);
+                        if (now > lastReportedRecords) {
+                            lastReportedRecords = now;
+                            onProgress(Protocol::ScanProgress{
+                                .phase = QStringLiteral("Scanning Btrfs"),
+                                .unit = QStringLiteral("records"),
+                                .processed = now,
+                                .total = 0
+                            });
+                        }
+                    }
                 }
             }
 
-            quint64 size = 0;
-            qint64 modificationTime = 0;
-            quint8 flags = 0;
-
-            if (inodeInfo) {
-                size = inodeInfo->size;
-                modificationTime = inodeInfo->modificationTime;
-                flags = inodeInfo->flags;
+            if (localStreamed > 0) {
+                totalRecordsStreamed.fetch_add(localStreamed, std::memory_order_relaxed);
             }
-            else {
-                /*
-                 * If inode metadata is unavailable, still emit a usable record from
-                 * the directory entry. This can happen for boundary/stub cases or
-                 * unusual metadata. Type information from btrfs_dir_item is enough to
-                 * mark directories and symlinks.
-                 */
-                if (isDirectoryFromBtrfsDirType(entry.btrfsType)) {
-                    flags |= FileRecord_IsDir;
-                }
+        }
 
-                if (isSymlinkFromBtrfsDirType(entry.btrfsType)) {
-                    flags |= FileRecord_IsSymlink;
-                }
-            }
-
-            /*
-             * Store names as UTF-8 bytes in the shared string pool. QString is used
-             * while scanning for convenience, but FileRecord stores byte offsets and
-             * lengths into the pooled UTF-8 representation.
-             */
-            const QByteArray nameUtf8 = entry.name.toUtf8();
-            if (nameUtf8.isEmpty()) {
-                continue;
-            }
-
-            const std::string_view nameView(
-                nameUtf8.constData(),
-                static_cast<std::size_t>(nameUtf8.size())
-            );
-
-            if (!stream.addRecord(
-                    entry.childRootId,
-                    entry.childInode,
-                    entry.rootId,
-                    entry.parentInode,
-                    nameView,
-                    size,
-                    modificationTime,
-                    flags,
+        if (!sharedAbort.load(std::memory_order_relaxed)) {
+            if (!stream.flush(
+                    emitMutex,
+                    globalStringPoolLength,
                     onFileRecordChunk,
                     onFileRecordNamespaceChunk,
                     onStringPoolChunk)) {
-                return false;
+                sharedAbort.store(true, std::memory_order_relaxed);
             }
+        }
+    };
 
-            ++recordsStreamed;
-
-            if (onProgress && ((recordsStreamed & 4095ULL) == 0)) {
-                onProgress(Protocol::ScanProgress{
-                    .phase = QStringLiteral("Streaming Btrfs records"),
-                    .unit = QStringLiteral("records"),
-                    .processed = recordsStreamed,
-                    .total = static_cast<quint64>(estimatedEntryCount + estimatedSyntheticRootCount)
-                });
+    if (workerCount <= 1) {
+        runWorker();
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount);
+        for (std::size_t i = 0; i < workerCount; ++i) {
+            workers.emplace_back(runWorker);
+        }
+        for (std::thread& worker : workers) {
+            if (worker.joinable()) {
+                worker.join();
             }
         }
     }
 
-    if (!stream.flush(
-            onFileRecordChunk,
-            onFileRecordNamespaceChunk,
-            onStringPoolChunk)) {
+    if (sharedAbort.load(std::memory_order_relaxed)) {
+        if (!firstError.isEmpty() && (!shouldCancel || !shouldCancel())) {
+            if (onError) {
+                onError(firstError);
+            }
+        }
         return false;
     }
 
+    const quint64 recordsStreamed = totalRecordsStreamed.load(std::memory_order_relaxed);
     if (onProgress) {
         onProgress(Protocol::ScanProgress{
-            .phase = QStringLiteral("Streaming Btrfs records"),
+            .phase = QStringLiteral("Scanning Btrfs"),
             .unit = QStringLiteral("records"),
             .processed = recordsStreamed,
             .total = recordsStreamed
@@ -1806,12 +1903,14 @@ bool BtrfsScannerEngine::scanMountedFilesystem(
     }
 
 #ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "[BtrfsScannerEngine] emitted records="
+    std::cerr << "[BtrfsScannerEngine] workers="
+              << workerCount
+              << " emitted records="
               << recordsStreamed
               << " stringPoolBytes="
-              << stream.totalStringPoolLength
+              << globalStringPoolLength
               << " roots="
-              << rootStates.size()
+              << mountedRoots.size()
               << "\n";
 #endif
 

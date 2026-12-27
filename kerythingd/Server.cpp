@@ -14,8 +14,10 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QMetaObject>
 
 #include "BlockDeviceHelper.h"
+#include "ScannerHelper.h"
 
 #include <systemd/sd-daemon.h>
 #include <sys/stat.h>
@@ -135,6 +137,37 @@ Server::Server(QObject* parent)
             this, &Server::scheduleKnownDevicesRefresh);
 
     startIdleShutdownTimerIfIdle();
+}
+
+Server::~Server()
+{
+    shuttingDown_ = true;
+    pendingScans_.clear();
+
+    for (ActiveScan& active : activeScans_) {
+        if (active.backpressure) {
+            {
+                std::lock_guard lock(active.backpressure->mutex);
+                active.backpressure->closed.store(true, std::memory_order_release);
+                if (active.job) {
+                    active.job->cancelled.store(true, std::memory_order_release);
+                }
+            }
+            active.backpressure->cv.notify_all();
+        } else if (active.job) {
+            active.job->cancelled.store(true, std::memory_order_release);
+        }
+
+        if (active.thread) {
+            active.thread->disconnect(this);
+            active.thread->quit();
+            active.thread->wait();
+            delete active.thread;
+            active.thread = nullptr;
+        }
+    }
+
+    activeScans_.clear();
 }
 
 std::optional<gid_t> Server::resolveSocketGroupId()
@@ -377,6 +410,12 @@ void Server::addClientConnection(QLocalSocket* socket)
     connect(connection, &ClientConnection::liveUpdateDevicesChanged,
             this, &Server::updateLiveUpdateWatchers);
 
+    connect(connection, &ClientConnection::scanRequested,
+            this, &Server::onScanRequested);
+
+    connect(connection, &ClientConnection::scanCancelRequested,
+            this, &Server::onScanCancelRequested);
+
     clients_.push_back(connection);
 
     connection->sendReady();
@@ -458,15 +497,226 @@ void Server::onClientDisconnected(ClientConnection* connection)
         std::remove(clients_.begin(), clients_.end(), connection),
         clients_.end());
 
+    pendingScans_.erase(
+        std::remove_if(
+            pendingScans_.begin(),
+            pendingScans_.end(),
+            [connection](const PendingScan& pending) {
+                return pending.client == connection || !pending.client;
+            }
+        ),
+        pendingScans_.end());
+
     std::cout << "Client disconnected\n";
 
     updateLiveUpdateWatchers();
+    dispatchPendingScans();
+    startIdleShutdownTimerIfIdle();
+}
+
+bool Server::canStartScanNow(const ScanJob& job) const
+{
+    for (const ActiveScan& active : activeScans_) {
+        if (!active.job) {
+            continue;
+        }
+
+        // Never run two concurrent scans on the exact same partition/deviceId.
+        if (!job.deviceId.isEmpty() && active.job->deviceId == job.deviceId) {
+            return false;
+        }
+
+        // Serialize partitions that share the same rotational spinning disk
+        // so concurrent seeks do not thrash the drive head.
+        if (job.deviceIsRotational &&
+            active.job->deviceIsRotational &&
+            !job.physicalDiskKey.isEmpty() &&
+            active.job->physicalDiskKey == job.physicalDiskKey) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+void Server::onScanRequested(
+    ClientConnection* connection,
+    std::shared_ptr<ScanJob> job,
+    std::shared_ptr<ScanBackpressure> backpressure)
+{
+    if (shuttingDown_ || !connection || !job) {
+        return;
+    }
+
+    stopIdleShutdownTimer();
+
+    if (const auto diskInfo = ScannerHelper::physicalDiskInfoForDevNode(job->devNode)) {
+        job->physicalDiskKey = diskInfo->diskKey;
+        job->deviceIsRotational = diskInfo->isRotational;
+    } else {
+        job->physicalDiskKey = job->devNode;
+        job->deviceIsRotational = false;
+    }
+
+    pendingScans_.push_back(PendingScan{
+        .client = connection,
+        .job = std::move(job),
+        .backpressure = std::move(backpressure)
+    });
+
+    dispatchPendingScans();
+}
+
+void Server::onScanCancelRequested(ClientConnection* connection, quint32 requestId)
+{
+    if (!connection) {
+        return;
+    }
+
+    for (auto it = pendingScans_.begin(); it != pendingScans_.end(); ++it) {
+        if (it->client == connection && it->job && it->job->requestId == requestId) {
+            const QString deviceId = it->job->deviceId;
+            pendingScans_.erase(it);
+            connection->onScanCancelled(requestId, deviceId);
+            startIdleShutdownTimerIfIdle();
+            return;
+        }
+    }
+}
+
+void Server::dispatchPendingScans()
+{
+    if (shuttingDown_) {
+        return;
+    }
+
+    std::size_t idx = 0;
+    while (idx < pendingScans_.size()) {
+        PendingScan& pending = pendingScans_[idx];
+
+        if (!pending.client || !pending.job) {
+            pendingScans_.erase(pendingScans_.begin() + static_cast<std::ptrdiff_t>(idx));
+            continue;
+        }
+
+        if (pending.job->cancelled.load(std::memory_order_acquire) ||
+            (pending.backpressure && pending.backpressure->closed.load(std::memory_order_acquire))) {
+            QPointer<ClientConnection> client = pending.client;
+            const quint32 requestId = pending.job->requestId;
+            const QString deviceId = pending.job->deviceId;
+            pendingScans_.erase(pendingScans_.begin() + static_cast<std::ptrdiff_t>(idx));
+            if (client) {
+                client->onScanCancelled(requestId, deviceId);
+            }
+            continue;
+        }
+
+        if (activeScans_.size() >= kMaxConcurrentScans) {
+            break;
+        }
+
+        if (!canStartScanNow(*pending.job)) {
+            ++idx;
+            continue;
+        }
+
+        PendingScan ready = std::move(pending);
+        pendingScans_.erase(pendingScans_.begin() + static_cast<std::ptrdiff_t>(idx));
+        startScan(std::move(ready));
+    }
+}
+
+void Server::startScan(PendingScan pending)
+{
+    if (!pending.client || !pending.job) {
+        return;
+    }
+
+    const quint64 scanId = nextScanId_++;
+
+    auto* thread = new QThread();
+    thread->setObjectName(QStringLiteral("ScannerWorker-%1").arg(scanId));
+
+    auto* worker = new ScannerWorker(pending.backpressure);
+    worker->moveToThread(thread);
+
+    connect(thread, &QThread::finished,
+            worker, &QObject::deleteLater);
+
+    ClientConnection* client = pending.client.data();
+
+    connect(worker, &ScannerWorker::scanStarted,
+            client, &ClientConnection::onScanStarted,
+            Qt::QueuedConnection);
+    connect(worker, &ScannerWorker::scanProgress,
+            client, &ClientConnection::onScanProgress,
+            Qt::QueuedConnection);
+    connect(worker, &ScannerWorker::scanChunkFrameReady,
+            client, &ClientConnection::onScanChunkFrameReady,
+            Qt::QueuedConnection);
+    connect(worker, &ScannerWorker::scanCompleted,
+            client, &ClientConnection::onScanCompleted,
+            Qt::QueuedConnection);
+    connect(worker, &ScannerWorker::scanCancelled,
+            client, &ClientConnection::onScanCancelled,
+            Qt::QueuedConnection);
+    connect(worker, &ScannerWorker::scanError,
+            client, &ClientConnection::onScanError,
+            Qt::QueuedConnection);
+
+    connect(thread, &QThread::finished,
+            this, [this, scanId]() {
+                onActiveScanFinished(scanId);
+            },
+            Qt::QueuedConnection);
+
+    std::shared_ptr<ScanJob> job = pending.job;
+
+    activeScans_.push_back(ActiveScan{
+        .id = scanId,
+        .client = pending.client,
+        .job = job,
+        .backpressure = std::move(pending.backpressure),
+        .thread = thread,
+        .worker = worker
+    });
+
+    thread->start();
+
+    // Dispatch via QueuedConnection after thread->start() so thread->quit()
+    // always runs inside QThread::exec() and cannot be lost before exec() enters.
+    QMetaObject::invokeMethod(worker, [worker, thread, job]() {
+        worker->startScan(job);
+        thread->quit();
+    }, Qt::QueuedConnection);
+}
+
+void Server::onActiveScanFinished(quint64 scanId)
+{
+    if (shuttingDown_) {
+        return;
+    }
+
+    for (auto it = activeScans_.begin(); it != activeScans_.end(); ++it) {
+        if (it->id == scanId) {
+            QThread* thread = it->thread;
+            activeScans_.erase(it);
+            if (thread) {
+                thread->wait();
+                thread->deleteLater();
+            }
+            break;
+        }
+    }
+
+    dispatchPendingScans();
     startIdleShutdownTimerIfIdle();
 }
 
 void Server::startIdleShutdownTimerIfIdle()
 {
-    if (!clients_.empty() || idleShutdownTimer_.isActive()) {
+    if (!clients_.empty() || !activeScans_.empty() || !pendingScans_.empty() ||
+        idleShutdownTimer_.isActive()) {
         return;
     }
 
@@ -486,7 +736,7 @@ void Server::stopIdleShutdownTimer()
 
 void Server::maybeShutdownAfterIdle()
 {
-    if (!clients_.empty()) {
+    if (!clients_.empty() || !activeScans_.empty() || !pendingScans_.empty()) {
         return;
     }
 

@@ -6,6 +6,7 @@
 
 #include <expected>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 #include <QString>
@@ -14,6 +15,11 @@
 #include "Protocol.h"
 
 namespace ScannerHelper {
+
+    struct PhysicalDiskInfo {
+        QString diskKey;
+        bool isRotational = false;
+    };
 
     using FileRecordChunkCallback = std::function<bool(const std::vector<FileRecord>&)>;
     using FileRecordNamespaceChunkCallback = std::function<bool(const std::vector<FileRecordNamespace>&)>;
@@ -25,6 +31,7 @@ namespace ScannerHelper {
     bool isAllowedFsType(const QString& fsType);
 
     std::expected<QString, QString> validateDevNode(const QString& inputPath);
+    std::optional<PhysicalDiskInfo> physicalDiskInfoForDevNode(const QString& devNode);
 
     bool scanDevice(const QString& devNode,
                     const QString& fsType,

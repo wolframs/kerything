@@ -19,6 +19,13 @@ ScannerWorker::ScannerWorker(
 {
 }
 
+void ScannerWorker::emitErrorOnce(quint32 requestId, const QString& errorText)
+{
+    if (!errorEmitted_.exchange(true, std::memory_order_acq_rel)) {
+        Q_EMIT scanError(requestId, errorText);
+    }
+}
+
 bool ScannerWorker::emitChunkFrame(const std::shared_ptr<ScanJob>& jobRef, QByteArray frame)
 {
     if (!jobRef) {
@@ -26,7 +33,7 @@ bool ScannerWorker::emitChunkFrame(const std::shared_ptr<ScanJob>& jobRef, QByte
     }
 
     if (frame.isEmpty()) {
-        Q_EMIT scanError(jobRef->requestId, QStringLiteral("scan chunk exceeded maximum protocol frame size"));
+        emitErrorOnce(jobRef->requestId, QStringLiteral("scan chunk exceeded maximum protocol frame size"));
         return false;
     }
 
@@ -60,6 +67,8 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
     if (!job) {
         return;
     }
+
+    errorEmitted_.store(false, std::memory_order_release);
 
     if (job->cancelled.load(std::memory_order_acquire) ||
         (backpressure_ && backpressure_->closed.load(std::memory_order_acquire))) {
@@ -127,8 +136,12 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
                 Protocol::packScanStringPoolChunkFrame(requestId, stringPoolChunk)
             );
         },
-        [this, requestId](const QString& errorText) {
-            Q_EMIT scanError(requestId, errorText);
+        [this, requestId, jobRef](const QString& errorText) {
+            if (jobRef->cancelled.load(std::memory_order_acquire) ||
+                (backpressure_ && backpressure_->closed.load(std::memory_order_acquire))) {
+                return;
+            }
+            emitErrorOnce(requestId, errorText);
         },
         [this, jobRef]() -> bool {
             return jobRef->cancelled.load(std::memory_order_relaxed) ||
@@ -139,11 +152,15 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
         }
     );
 
-    if (jobRef->cancelled.load(std::memory_order_acquire) ||
-        (backpressure_ && backpressure_->closed.load(std::memory_order_acquire))) {
-        Q_EMIT scanCancelled(requestId, jobRef->deviceId);
-    } else if (ok) {
-        Q_EMIT scanCompleted(requestId, jobRef->deviceId, jobRef->devNode, jobRef->fsType);
+    if (!errorEmitted_.load(std::memory_order_acquire)) {
+        if (jobRef->cancelled.load(std::memory_order_acquire) ||
+            (backpressure_ && backpressure_->closed.load(std::memory_order_acquire))) {
+            Q_EMIT scanCancelled(requestId, jobRef->deviceId);
+        } else if (ok) {
+            Q_EMIT scanCompleted(requestId, jobRef->deviceId, jobRef->devNode, jobRef->fsType);
+        } else {
+            emitErrorOnce(requestId, QStringLiteral("device scan failed"));
+        }
     }
 
     currentJob_.reset();

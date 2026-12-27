@@ -1,15 +1,131 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
 
-#include <fstream>
+#include "NtfsScannerEngine.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cerrno>
+#include <cstddef>
+#include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <limits>
-#include "../lib/utfcpp/utf8.h"
+#include <mutex>
+#include <thread>
+#include <unistd.h>
 
-#include "NtfsScannerEngine.h"
+#include <QFile>
+
+#include "../lib/utfcpp/utf8.h"
 #include "Protocol.h"
 
+static_assert(sizeof(off_t) >= 8, "64-bit off_t is required for large NTFS partitions");
+
 namespace NtfsScannerEngine {
+
+    namespace {
+        constexpr uint32_t kMaxParallelWorkers = 8;
+        constexpr uint64_t kMinRecordsForParallelScan = 65536;
+        constexpr uint64_t kBatchSizeBytes = 4ULL * 1024 * 1024;
+        constexpr uint64_t kCancelCheckMask = 1023ULL;
+
+        struct UniqueFd {
+            int fd = -1;
+
+            explicit UniqueFd(int value = -1) : fd(value) {}
+            ~UniqueFd()
+            {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+            }
+
+            UniqueFd(const UniqueFd&) = delete;
+            UniqueFd& operator=(const UniqueFd&) = delete;
+
+            [[nodiscard]] bool valid() const noexcept { return fd >= 0; }
+        };
+
+        struct RawFileNameRef {
+            const char* utf16Bytes = nullptr;
+            uint8_t nameLength = 0;
+            uint8_t namespaceType = 0;
+            uint64_t parentDirectory = 0;
+            uint64_t modificationTime = 0;
+            uint64_t dataSize = 0;
+        };
+
+        struct MftBatchTask {
+            uint64_t diskOffset = 0;
+            uint64_t startRecordIndex = 0;
+            uint64_t recordCount = 0;
+        };
+
+        bool preadExact(int fd, char* data, std::size_t size, uint64_t offset)
+        {
+            const uint64_t maxOff = static_cast<uint64_t>(std::numeric_limits<off_t>::max());
+            if (offset > maxOff || size > maxOff - offset) {
+                return false;
+            }
+
+            std::size_t totalRead = 0;
+            while (totalRead < size) {
+                const ssize_t n = ::pread(
+                    fd,
+                    data + totalRead,
+                    size - totalRead,
+                    static_cast<off_t>(offset + totalRead)
+                );
+
+                if (n < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    return false;
+                }
+
+                if (n == 0) {
+                    return false;
+                }
+
+                totalRead += static_cast<std::size_t>(n);
+            }
+
+            return true;
+        }
+
+        void decodeUtf16LeToUtf8(const char* utf16Bytes, uint8_t charCount, std::string& out)
+        {
+            out.clear();
+            if (!utf16Bytes || charCount == 0) {
+                return;
+            }
+
+            out.reserve(charCount);
+
+            for (std::size_t i = 0; i < charCount; ++i) {
+                uint16_t ch = 0;
+                std::memcpy(&ch, utf16Bytes + (i * sizeof(uint16_t)), sizeof(uint16_t));
+                if (ch < 0x80) {
+                    out.push_back(static_cast<char>(ch));
+                    continue;
+                }
+
+                // Non-ASCII character encountered: convert the remaining tail
+                // through an aligned stack buffer so surrogate pairs decode cleanly.
+                char16_t aligned[256];
+                const std::size_t remaining = charCount - i;
+                std::memcpy(aligned, utf16Bytes + (i * sizeof(uint16_t)), remaining * sizeof(char16_t));
+                try {
+                    utf8::utf16to8(aligned, aligned + remaining, std::back_inserter(out));
+                } catch (const utf8::invalid_utf16&) {
+                    out = "Invalid UTF-16 Data";
+                }
+                return;
+            }
+        }
+    } // namespace
 
     bool reportError(const ScannerHelper::ErrorCallback& onError, const QString& message) {
         std::cerr << message.toStdString() << "\n";
@@ -19,11 +135,6 @@ namespace NtfsScannerEngine {
         }
 
         return false;
-    }
-
-    bool readExact(std::ifstream& disk, char* data, std::streamsize size) {
-        disk.read(data, size);
-        return disk && disk.gcount() == size;
     }
 
     bool rangeFits(uint64_t offset, uint64_t length, uint64_t size) {
@@ -113,8 +224,8 @@ namespace NtfsScannerEngine {
 
         while (runPos < runEnd && *runPos != 0) {
             uint8_t header = *runPos++;
-            uint8_t lenSize = header & 0x0F; // How many bytes encode the length
-            uint8_t offSize = (header >> 4) & 0x0F; // How many bytes encode the offset
+            uint8_t lenSize = header & 0x0F;
+            uint8_t offSize = (header >> 4) & 0x0F;
 
             if (lenSize == 0 ||
                 lenSize > 8 ||
@@ -133,7 +244,6 @@ namespace NtfsScannerEngine {
                 runOff |= static_cast<int64_t>(*runPos++) << (i * 8);
             }
 
-            // Sign extend the offset: NTFS offsets are relative and can be negative!
             if (offSize > 0 && (runOff & (1ULL << (offSize * 8 - 1)))) {
                 for (int i = offSize; i < 8; ++i) {
                     runOff |= (0xFFULL << (i * 8));
@@ -172,14 +282,10 @@ namespace NtfsScannerEngine {
             return;
         }
 
-        // updateSequenceOffset is relative to the start of the record
         uint16_t* updateSequenceArray = reinterpret_cast<uint16_t*>(buffer + header->updateSequenceOffset);
         uint16_t sequenceNumber = updateSequenceArray[0];
 
-        // Number of sectors (usually 2 for a 1024 byte record)
-        // header->updateSequenceSize includes the sequence number itself, so we subtract 1
         int sectorCount = header->updateSequenceSize - 1;
-
         if (sectorCount <= 0) {
             return;
         }
@@ -188,27 +294,19 @@ namespace NtfsScannerEngine {
             return;
         }
 
-        // Use recordSize to determine the actual bytes per sector for this record
         uint32_t bytesPerSector = recordSize / sectorCount;
 
         for (int i = 0; i < sectorCount; ++i) {
-            // The last 2 bytes of every sector
             uint32_t offset = ((i + 1) * bytesPerSector) - 2;
-
-            // Safety check to prevent buffer overflow if MFT header is corrupt
             if (offset + 2 > recordSize) {
                 break;
             }
 
             uint16_t* sectorEnd = reinterpret_cast<uint16_t*>(buffer + offset);
-
-            // Safety check: if it doesn't match, the record is corrupt or partially written
             if (*sectorEnd != sequenceNumber) {
-                // In a real recovery tool, you'd log a warning here
                 continue;
             }
 
-            // Replace the sequence number with the actual data from the array
             *sectorEnd = updateSequenceArray[i + 1];
         }
     }
@@ -219,6 +317,9 @@ namespace NtfsScannerEngine {
         uint32_t mftRecordSize,
         uint64_t mftIndex,
         NtfsDatabase& db,
+        std::string& scratchUtf8,
+        std::mutex& emitMutex,
+        uint32_t& globalStringPoolLength,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk)
     {
@@ -238,45 +339,37 @@ namespace NtfsScannerEngine {
         bool isBaseRecord = true;
 
         if (header->baseFileRecord != 0) {
-            // If the record has a reference to a base record, it implies that this
-            // is an extension record. Get the base index.
             baseIndex = header->baseFileRecord & 0xFFFFFFFFFFFFULL;
             isBaseRecord = false;
         }
 
-        FileInfo info = {{}, 0, static_cast<bool>(header->flags & 0x02), false, 0, baseIndex};
+        bool isDir = (header->flags & 0x02) != 0;
+        bool isSymlink = false;
         uint32_t attrOffset = header->firstAttributeOffset;
-        uint32_t recordSize = header->usedSize; // Use the size reported by the header
+        uint32_t recordSize = header->usedSize;
 
-        std::vector<TempFileLink> allNames;
+        RawFileNameRef inlineNames[8];
+        std::size_t inlineCount = 0;
+        std::vector<RawFileNameRef> overflowNames;
 
         uint64_t sizeFromData = 0;
         bool dataAttrFound = false;
         bool attributeListFound = false;
 
-        // Iterate through all attributes in the record until we hit the 0xFFFFFFFF end marker
-        // Safety: Ensure attrOffset starts within the buffer
         while (attrOffset + sizeof(AttributeHeader) <= recordSize) {
             auto* attr = reinterpret_cast<AttributeHeader*>(buffer + attrOffset);
 
-            // Validation: If attribute length is 0 or exceeds remaining buffer, it's corrupt.
             if (attr->length == 0 || (attrOffset + attr->length) > recordSize) {
                 break;
             }
 
-            // 0xFFFFFFFF is the end-of-attributes marker in NTFS
             if (attr->type == 0xFFFFFFFF) {
                 break;
             }
 
             if (attr->type == 0x20) { // $ATTRIBUTE_LIST
-                // Presence of the $ATTRIBUTE_LIST header indicates that there are
-                // extension records which are related to this record.
                 attributeListFound = true;
-            }
-            else if (attr->type == 0x30) { // $FILE_NAME
-                // Check if attribute is Resident.
-                // $FILE_NAME is expected to be resident.
+            } else if (attr->type == 0x30) { // $FILE_NAME
                 if (attr->nonResident == 0) {
                     if (!residentHeaderFits(attrOffset, attr, recordSize)) {
                         attrOffset += attr->length;
@@ -292,35 +385,33 @@ namespace NtfsScannerEngine {
 
                     const uint32_t nameDataOffset = attrOffset + res->dataOffset;
 
-                    // Safety check: ensure the data offset and the FileNameAttribute struct fit
                     if (nameDataOffset + sizeof(FileNameAttribute) <= recordSize) {
                         auto* fn = reinterpret_cast<FileNameAttribute*>(buffer + nameDataOffset);
 
-                        // Further safety: ensure the actual UTF-16 string fits in the record
-                        // nameLength is in characters (2 bytes each)
                         if (nameDataOffset + offsetof(FileNameAttribute, name) + (fn->nameLength * 2) <= recordSize) {
-                            // Derive isDir from $FILE_NAME::flags as well as from the MFT record header.
-                            // This fixes extension records that carry a $FILE_NAME but whose MFT header does
-                            // not set FILE_ATTRIBUTE_DIRECTORY.
                             if (fn->flags & FILE_ATTRIBUTE_DIRECTORY) {
-                                info.isDir = true;
+                                isDir = true;
                             }
 
-                            // MFT references are 64-bit, but only the first 48 bits are the record index.
-                            // The top 16 bits are the "Sequence Number" used for consistency checks.
-                            allNames.push_back({
-                                utf16ToUtf8(fn->name, fn->nameLength),
-                                fn->parentDirectory & 0xFFFFFFFFFFFFULL,
-                                fn->namespaceType,
-                                fn->modificationTime,
-                                fn->dataSize
-                            });
+                            const RawFileNameRef ref{
+                                .utf16Bytes = buffer + nameDataOffset + offsetof(FileNameAttribute, name),
+                                .nameLength = fn->nameLength,
+                                .namespaceType = fn->namespaceType,
+                                .parentDirectory = fn->parentDirectory & 0xFFFFFFFFFFFFULL,
+                                .modificationTime = fn->modificationTime,
+                                .dataSize = fn->dataSize
+                            };
 
-                            // Check if this name attribute indicates a reparse point (Symlink/Junction)
+                            if (inlineCount < std::size(inlineNames)) {
+                                inlineNames[inlineCount++] = ref;
+                            } else {
+                                overflowNames.push_back(ref);
+                            }
+
                             if (fn->flags & FILE_ATTRIBUTE_REPARSE_POINT) {
                                 if (fn->reparseValue == IO_REPARSE_TAG_SYMLINK ||
                                     fn->reparseValue == IO_REPARSE_TAG_MOUNT_POINT) {
-                                    info.isSymlink = true;
+                                    isSymlink = true;
                                 }
                             }
                         }
@@ -328,13 +419,6 @@ namespace NtfsScannerEngine {
                 }
 #ifdef KERYTHING_ENABLE_LOGGING
                 else {
-                    /*
-                     * $FILE_NAME is expected to be resident on NTFS. If it is marked
-                     * non-resident, treat this attribute as malformed/unsupported and
-                     * skip it. Implementing generic non-resident reads here would require
-                     * disk access and runlist resolution in processMftRecord(), and would
-                     * likely mask corrupt metadata rather than improve real-world scans.
-                     */
                     std::cerr << "Skipping non-resident $FILE_NAME attribute"
                               << " mftIndex=" << mftIndex
                               << " attrOffset=" << attrOffset
@@ -342,8 +426,7 @@ namespace NtfsScannerEngine {
                               << "\n";
                 }
 #endif
-            }
-            else if (attr->type == 0x80 && attr->nameLength == 0) { // $DATA (unnamed) (The actual file content)
+            } else if (attr->type == 0x80 && attr->nameLength == 0) { // $DATA (unnamed)
                 dataAttrFound = true;
 
                 if (attr->nonResident == 0) {
@@ -359,7 +442,6 @@ namespace NtfsScannerEngine {
                         continue;
                     }
 
-                    // Resident: data is right here in the MFT record
                     sizeFromData = res->dataLength;
                 } else {
                     if (!nonResidentHeaderFits(attrOffset, attr, recordSize)) {
@@ -367,7 +449,6 @@ namespace NtfsScannerEngine {
                         continue;
                     }
 
-                    // Non-resident: data is stored elsewhere, but we can still get the file size from the header
                     sizeFromData = reinterpret_cast<NonResidentHeader*>(buffer + attrOffset + sizeof(AttributeHeader))->dataSize;
                 }
             }
@@ -375,59 +456,127 @@ namespace NtfsScannerEngine {
             attrOffset += attr->length;
         }
 
-        // Check if record is a single record on its own, i.e. record is a base record
-        // without has an attribute list (presence of an attribute list indicates that
-        // there are extension records which are related to this record).
-        //
-        // If it's a single record on its own, we can add the file to the database now.
-        // Otherwise, we need to wait until we have all records related to this file
-        // to process them later.
-        if (isBaseRecord && !attributeListFound) {
-            // Record is on its own, we can add it to the database now.
-            return finalizeAndAddFile(
-                info,
-                allNames,
-                dataAttrFound,
-                sizeFromData,
-                db,
-                onFileRecordChunk,
-                onStringPoolChunk
-            );
-        }
-        else {
-            // Record is part of two or more records related to the file.
-            // We need to wait until we have all records related to this file
-            // before adding the file information to the database,
-            // so that we can properly handle hard links and DOS aliases,
-            // as well as capture missing file size or modification date.
-            //
-            // Note that almost all records in the MFT are going to be
-            // base records on their own, so this logic isn't used much.
-            // However, these files may either not appear in the index, or may
-            // have missing file size or modification date without this step.
-            //
-            // On my two test drives, one had 0.4% and the other had 2.7%
-            // of records which are related to multiple records.
+        const std::size_t totalNameCount = inlineCount + overflowNames.size();
+        const auto getNameRef = [&](std::size_t idx) -> const RawFileNameRef& {
+            return idx < inlineCount ? inlineNames[idx] : overflowNames[idx - inlineCount];
+        };
 
-            if (!dataAttrFound && allNames.empty() && !isBaseRecord) {
-                // This extension record doesn't contain any information we care about.
-                // Keep empty base records with $ATTRIBUTE_LIST, though: the base MFT
-                // header is authoritative for flags such as "is directory", and losing
-                // it can cause child paths to resolve at the mount root.
+        // Fast path: standalone base record with no $ATTRIBUTE_LIST.
+        // Filter DOS 8.3 aliases before UTF-16 decoding and emit with zero heap allocations.
+        if (isBaseRecord && !attributeListFound) {
+            if (totalNameCount == 0) {
                 return true;
             }
 
-            db.extensionRecordFileInfos[baseIndex].emplace_back(
-                std::move(allNames), // allNames is moved here
-                info.isDir,
-                info.isSymlink,
-                mftIndex,
-                dataAttrFound,
-                sizeFromData
-            );
+            uint64_t modificationTime = 0;
+            uint64_t sizeFromFileName = 0;
 
-            // Note for future me: 'allNames' is moved into the record - it must not be used afterward.
+            uint8_t keepInlineMask = 0;
+            std::vector<uint8_t> keepOverflow;
+            if (!overflowNames.empty()) {
+                keepOverflow.resize(overflowNames.size(), 0);
+            }
+
+            for (std::size_t i = 0; i < totalNameCount; ++i) {
+                const RawFileNameRef& entry = getNameRef(i);
+
+                bool isDuplicateDosName = false;
+                if (entry.namespaceType == 2) {
+                    for (std::size_t j = 0; j < totalNameCount; ++j) {
+                        const RawFileNameRef& other = getNameRef(j);
+                        if (other.namespaceType != 2 && other.parentDirectory == entry.parentDirectory) {
+                            isDuplicateDosName = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (!isDuplicateDosName) {
+                    if (i < inlineCount) {
+                        keepInlineMask |= static_cast<uint8_t>(1u << i);
+                    } else {
+                        keepOverflow[i - inlineCount] = 1;
+                    }
+
+                    if (modificationTime == 0 || entry.namespaceType == 1 || entry.namespaceType == 3) {
+                        modificationTime = ntfsFiletimeToUnixSeconds(entry.modificationTime);
+                        sizeFromFileName = entry.dataSize;
+                    }
+                }
+            }
+
+            const uint64_t finalSize = dataAttrFound ? sizeFromData : sizeFromFileName;
+
+            for (std::size_t i = 0; i < totalNameCount; ++i) {
+                const bool kept = (i < inlineCount)
+                    ? ((keepInlineMask & static_cast<uint8_t>(1u << i)) != 0)
+                    : (keepOverflow[i - inlineCount] != 0);
+                if (!kept) {
+                    continue;
+                }
+
+                const RawFileNameRef& entry = getNameRef(i);
+                decodeUtf16LeToUtf8(entry.utf16Bytes, entry.nameLength, scratchUtf8);
+                if (scratchUtf8.empty()) {
+                    continue;
+                }
+
+                if (scratchUtf8[0] == '$' && baseIndex <= 38) {
+                    continue;
+                }
+
+                const std::string_view emitName = (scratchUtf8 == ".")
+                    ? std::string_view{}
+                    : std::string_view(scratchUtf8);
+
+                if (!db.add(
+                        emitName,
+                        baseIndex,
+                        entry.parentDirectory,
+                        finalSize,
+                        modificationTime,
+                        isDir,
+                        isSymlink,
+                        emitMutex,
+                        globalStringPoolLength,
+                        onFileRecordChunk,
+                        onStringPoolChunk)) {
+                    return false;
+                }
+            }
+
+            return true;
         }
+
+        // Deferred path: base record with $ATTRIBUTE_LIST or extension record.
+        // Do NOT intra-record filter DOS 8.3 aliases here because Win32 and DOS
+        // $FILE_NAME attributes can span separate base/extension records.
+        if (!dataAttrFound && totalNameCount == 0 && !isBaseRecord) {
+            return true;
+        }
+
+        std::vector<TempFileLink> allNames;
+        allNames.reserve(totalNameCount);
+        for (std::size_t i = 0; i < totalNameCount; ++i) {
+            const RawFileNameRef& entry = getNameRef(i);
+            decodeUtf16LeToUtf8(entry.utf16Bytes, entry.nameLength, scratchUtf8);
+            allNames.push_back(TempFileLink{
+                .name = scratchUtf8,
+                .parent = entry.parentDirectory,
+                .namespaceType = entry.namespaceType,
+                .modTime = entry.modificationTime,
+                .dataSize = entry.dataSize
+            });
+        }
+
+        db.extensionRecordFileInfos[baseIndex].emplace_back(
+            std::move(allNames),
+            isDir,
+            isSymlink,
+            mftIndex,
+            dataAttrFound,
+            sizeFromData
+        );
 
         return true;
     }
@@ -438,19 +587,15 @@ namespace NtfsScannerEngine {
         bool dataAttrFound,
         uint64_t sizeFromData,
         NtfsDatabase& db,
+        std::mutex& emitMutex,
+        uint32_t& globalStringPoolLength,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk)
     {
-        // NTFS Gotcha: Files can have multiple names (Hard Links or DOS 8.3 aliases).
-        // We filter out the DOS names to avoid duplicates in the complete file list.
-
-        // Process gathered names
-        // Filter out DOS/POSIX names ONLY if a Win32 name exists for the same record.
-        // Usually, a DOS name is a duplicate of a Win32 name in the same parent folder.
         uint64_t sizeFromFileName = 0;
         for (const auto& entry : allNames) {
             bool isDuplicateDosName = false;
-            if (entry.namespaceType == 2) { // DOS Namespace
+            if (entry.namespaceType == 2) {
                 for (const auto& other : allNames) {
                     if (other.namespaceType != 2 && other.parent == entry.parent) {
                         isDuplicateDosName = true;
@@ -462,57 +607,38 @@ namespace NtfsScannerEngine {
             if (!isDuplicateDosName) {
                 info.links.push_back({entry.name, entry.parent});
 
-                // Prefer metadata from Win32 or Win32/DOS combined namespaces
-                // Namespace: 0=POSIX, 1=Win32, 2=DOS, 3=Win32&DOS
                 if (info.modificationTime == 0 || entry.namespaceType == 1 || entry.namespaceType == 3) {
-                    // Convert NTFS FILETIME -> unix seconds (so UI/daemon can treat all fs the same)
                     info.modificationTime = ntfsFiletimeToUnixSeconds(entry.modTime);
                     sizeFromFileName = entry.dataSize;
                 }
             }
         }
 
-        // If no DATA attribute was found (e.g. some directories or system files),
-        // use the size cached in the filename attribute.
         info.size = dataAttrFound ? sizeFromData : sizeFromFileName;
 
-        // Add file information to the database
         for (const auto& link : info.links) {
             if (link.name.empty()) {
                 continue;
             }
 
-            // System files starting with $ are usually hidden in Everything
             if (link.name[0] == '$' && info.mftIndex <= 38) {
                 continue;
             }
 
-            // Insert root directory as empty string to match EXT4 scanner behaviour
-            if (link.name == ".") {
-                if (!db.add(
-                        "",
-                        info.mftIndex,
-                        link.parentIndex,
-                        info.size,
-                        info.modificationTime,
-                        info.isDir,
-                        info.isSymlink,
-                        onFileRecordChunk,
-                        onStringPoolChunk)) {
-                    return false;
-                }
-
-                continue;
-            }
+            const std::string_view emitName = (link.name == ".")
+                ? std::string_view{}
+                : std::string_view(link.name);
 
             if (!db.add(
-                    link.name,
+                    emitName,
                     info.mftIndex,
                     link.parentIndex,
                     info.size,
                     info.modificationTime,
                     info.isDir,
                     info.isSymlink,
+                    emitMutex,
+                    globalStringPoolLength,
                     onFileRecordChunk,
                     onStringPoolChunk)) {
                 return false;
@@ -524,12 +650,12 @@ namespace NtfsScannerEngine {
 
     bool processExtensionRecords(
         NtfsDatabase& db,
+        std::mutex& emitMutex,
+        uint32_t& globalStringPoolLength,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk)
     {
         for (const auto& [baseMftIndex, extensionRecords] : db.extensionRecordFileInfos) {
-            // Combine the data from all records that belong to the same base
-            // MFT record, then finalize the file once.
             FileInfo info{};
             info.mftIndex = baseMftIndex;
 
@@ -553,7 +679,6 @@ namespace NtfsScannerEngine {
                 );
             }
 
-            // Ignore groups without names
             if (allNames.empty()) {
                 continue;
             }
@@ -564,6 +689,8 @@ namespace NtfsScannerEngine {
                     dataAttrFound,
                     sizeFromData,
                     db,
+                    emitMutex,
+                    globalStringPoolLength,
                     onFileRecordChunk,
                     onStringPoolChunk)) {
                 return false;
@@ -580,11 +707,11 @@ namespace NtfsScannerEngine {
         }
 
         std::string out;
-        out.reserve(length * 2); // Pre-allocate to avoid multiple reallocs
+        out.reserve(length * 2);
 
         try {
             utf8::utf16to8(utf16_ptr, utf16_ptr + length, std::back_inserter(out));
-        } catch (const utf8::invalid_utf16& e) {
+        } catch (const utf8::invalid_utf16&) {
             return "Invalid UTF-16 Data";
         }
 
@@ -592,9 +719,7 @@ namespace NtfsScannerEngine {
     }
 
     uint64_t ntfsFiletimeToUnixSeconds(uint64_t filetime100ns) {
-        // NTFS FILETIME: 100ns intervals since 1601-01-01 (UTC)
-        // Unix time: seconds since 1970-01-01 (UTC)
-        static constexpr uint64_t kUnixEpochInFiletime100ns = 116444736000000000ULL; // 1970-01-01 in FILETIME units
+        static constexpr uint64_t kUnixEpochInFiletime100ns = 116444736000000000ULL;
         static constexpr uint64_t kTicksPerSecond = 10000000ULL;
 
         if (filetime100ns < kUnixEpochInFiletime100ns) {
@@ -609,38 +734,39 @@ namespace NtfsScannerEngine {
                     const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk,
                     const ScannerHelper::ErrorCallback& onError,
                     const ScannerHelper::CancelCallback& shouldCancel,
-                    const ScannerHelper::ProgressCallback& onProgress)
+                    const ScannerHelper::ProgressCallback& onProgress,
+                    const ScanOptions& options)
     {
-        // Opening a disk device requires 'root' privileges on Linux.
-        std::ifstream disk(devicePath.toStdString(), std::ios::binary);
-        if (!disk) {
-            std::perror("Error opening device");
-            std::cerr << "Make sure to use sudo and the correct partition (e.g., /dev/sdc2).\n";
-            return false;
+        const QByteArray encodedPath = QFile::encodeName(devicePath);
+        UniqueFd disk(::open(encodedPath.constData(), O_RDONLY | O_CLOEXEC));
+        if (!disk.valid()) {
+            return reportError(
+                onError,
+                QStringLiteral("Failed to open NTFS device %1: %2")
+                    .arg(devicePath, QString::fromLocal8Bit(std::strerror(errno)))
+            );
         }
 
-        NTFS_BootSector boot;
+        (void)::posix_fadvise(disk.fd, 0, 0, POSIX_FADV_SEQUENTIAL);
 
-        // Step 1: Read the boot sector to find the start of the MFT
-        if (!readExact(
-                disk,
-                reinterpret_cast<char*>(&boot),
-                static_cast<std::streamsize>(sizeof(boot)))) {
+        NTFS_BootSector boot{};
+        if (!preadExact(disk.fd, reinterpret_cast<char*>(&boot), sizeof(boot), 0)) {
             return reportError(
                 onError,
                 QStringLiteral("Failed to read NTFS boot sector from %1").arg(devicePath)
             );
         }
 
-        if (std::string(boot.oemID, 8) != "NTFS    ") {
+        if (std::string_view(boot.oemID, 8) != "NTFS    ") {
             return reportError(
                 onError,
                 QStringLiteral("%1 does not appear to be a valid NTFS partition").arg(devicePath)
             );
         }
 
-        uint64_t bytesPerCluster = static_cast<uint64_t>(boot.bytesPerSector) * boot.sectorsPerCluster;
-        uint64_t mftOffset = boot.mftStartLcn * bytesPerCluster;
+        const uint64_t bytesPerCluster =
+            static_cast<uint64_t>(boot.bytesPerSector) * boot.sectorsPerCluster;
+        const uint64_t mftOffset = boot.mftStartLcn * bytesPerCluster;
 
         if (boot.bytesPerSector == 0 ||
             boot.sectorsPerCluster == 0 ||
@@ -651,54 +777,67 @@ namespace NtfsScannerEngine {
             );
         }
 
-        // Determine Record Size: Usually 1024 bytes.
-        // If clustersPerFileRecord is negative, size is 2^(abs(value)).
-        int32_t clustersPerFileRecord = boot.clustersPerFileRecord;
-        uint32_t mftRecordSize = (clustersPerFileRecord > 0) ? (clustersPerFileRecord * bytesPerCluster) : (1 << (-clustersPerFileRecord));
+        const int32_t clustersPerFileRecord = boot.clustersPerFileRecord;
+        uint64_t mftRecordSize64 = 0;
+        if (clustersPerFileRecord > 0) {
+            mftRecordSize64 = static_cast<uint64_t>(clustersPerFileRecord) * bytesPerCluster;
+        } else if (clustersPerFileRecord < 0) {
+            const int32_t shift = -clustersPerFileRecord;
+            if (shift >= 31) {
+                return reportError(
+                    onError,
+                    QStringLiteral("Invalid NTFS clustersPerFileRecord %1 for %2")
+                        .arg(clustersPerFileRecord)
+                        .arg(devicePath)
+                );
+            }
+            mftRecordSize64 = 1ULL << shift;
+        } else {
+            return reportError(
+                onError,
+                QStringLiteral("Invalid NTFS clustersPerFileRecord 0 for %1").arg(devicePath)
+            );
+        }
 
-        if (mftRecordSize < sizeof(MFT_RecordHeader) ||
-            mftRecordSize > 1024 * 1024 ||
-            (8 * 1024 * 1024) / mftRecordSize == 0) {
+        if (mftRecordSize64 < sizeof(MFT_RecordHeader) ||
+            mftRecordSize64 > 1024 * 1024 ||
+            kBatchSizeBytes / mftRecordSize64 == 0) {
             return reportError(
                 onError,
                 QStringLiteral("Invalid NTFS MFT record size %1 for %2")
-                    .arg(mftRecordSize)
+                    .arg(mftRecordSize64)
                     .arg(devicePath)
             );
         }
 
-        std::cerr << "--- NTFS Volume Info ---" << "\n";
-        std::cerr << "Bytes per Sector:    " << boot.bytesPerSector << "\n";
-        std::cerr << "Sectors per Cluster: " << static_cast<int>(boot.sectorsPerCluster) << "\n";
-        std::cerr << "MFT Start LCN:       " << boot.mftStartLcn << "\n";
-        std::cerr << "MFT Offset (hex):    0x" << std::hex << mftOffset << std::dec << "\n";
-        std::cerr << "Record Size:         " << mftRecordSize << " bytes\n";
-        std::cerr << "------------------------" << "\n";
+        const uint32_t mftRecordSize = static_cast<uint32_t>(mftRecordSize64);
+
+#ifdef KERYTHING_ENABLE_LOGGING
+        std::cerr << "--- NTFS Volume Info ---\n"
+                  << "Bytes per Sector:    " << boot.bytesPerSector << "\n"
+                  << "Sectors per Cluster: " << static_cast<int>(boot.sectorsPerCluster) << "\n"
+                  << "MFT Start LCN:       " << boot.mftStartLcn << "\n"
+                  << "MFT Offset (hex):    0x" << std::hex << mftOffset << std::dec << "\n"
+                  << "Record Size:         " << mftRecordSize << " bytes\n"
+                  << "------------------------\n";
+#endif
 
         if (mftOffset == 0 || mftRecordSize == 0) {
-            std::cerr << "Invalid MFT parameters calculated. Struct alignment might be wrong.\n";
-            return false;
+            return reportError(
+                onError,
+                QStringLiteral("Invalid NTFS MFT offset or record size for %1").arg(devicePath)
+            );
         }
 
-        std::vector<char> buffer(mftRecordSize);
-
-        std::vector<MftRun> mftRuns;
-
-        // Step 2: Read MFT Record 0 (The MFT's own entry) to find all fragments of the MFT.
-        disk.seekg(mftOffset);
-        if (!disk ||
-            !readExact(
-                disk,
-                buffer.data(),
-                static_cast<std::streamsize>(mftRecordSize))) {
+        std::vector<char> mft0Buffer(mftRecordSize);
+        if (!preadExact(disk.fd, mft0Buffer.data(), mftRecordSize, mftOffset)) {
             return reportError(
                 onError,
                 QStringLiteral("Failed to read NTFS MFT record 0 from %1").arg(devicePath)
             );
         }
 
-        auto* mftHeader = reinterpret_cast<MFT_RecordHeader*>(buffer.data());
-
+        auto* mftHeader = reinterpret_cast<MFT_RecordHeader*>(mft0Buffer.data());
         if (std::string_view(mftHeader->signature, 4) != "FILE") {
             return reportError(
                 onError,
@@ -706,7 +845,7 @@ namespace NtfsScannerEngine {
             );
         }
 
-        applyFixups(buffer.data(), mftRecordSize);
+        applyFixups(mft0Buffer.data(), mftRecordSize);
 
         if (mftHeader->firstAttributeOffset >= mftRecordSize ||
             mftHeader->usedSize < mftHeader->firstAttributeOffset ||
@@ -717,12 +856,13 @@ namespace NtfsScannerEngine {
             );
         }
 
+        std::vector<MftRun> mftRuns;
         uint32_t mftAttrOffset = mftHeader->firstAttributeOffset;
         uint64_t totalMftSize = 0;
-        while (mftAttrOffset + sizeof(AttributeHeader) <= mftHeader->usedSize) {
-            auto* attr = reinterpret_cast<AttributeHeader*>(buffer.data() + mftAttrOffset);
 
-            // 0xFFFFFFFF is the end-of-attributes marker in NTFS
+        while (mftAttrOffset + sizeof(AttributeHeader) <= mftHeader->usedSize) {
+            auto* attr = reinterpret_cast<AttributeHeader*>(mft0Buffer.data() + mftAttrOffset);
+
             if (attr->type == 0xFFFFFFFF) {
                 break;
             }
@@ -744,7 +884,7 @@ namespace NtfsScannerEngine {
                     );
                 }
 
-                if (!parseMftRuns(buffer.data(), mftAttrOffset, mftRecordSize, mftRuns)) {
+                if (!parseMftRuns(mft0Buffer.data(), mftAttrOffset, mftRecordSize, mftRuns)) {
                     return reportError(
                         onError,
                         QStringLiteral("Invalid NTFS $MFT data runs for %1").arg(devicePath)
@@ -752,7 +892,7 @@ namespace NtfsScannerEngine {
                 }
 
                 auto* nonResident = reinterpret_cast<NonResidentHeader*>(
-                    buffer.data() + mftAttrOffset + sizeof(AttributeHeader));
+                    mft0Buffer.data() + mftAttrOffset + sizeof(AttributeHeader));
 
                 totalMftSize = nonResident->dataSize;
                 break;
@@ -768,20 +908,35 @@ namespace NtfsScannerEngine {
             );
         }
 
-        uint64_t totalRecords = totalMftSize / mftRecordSize;
-        std::cerr << "MFT consists of " << mftRuns.size() << " fragments.\n";
-        std::cerr << "Total MFT Records: " << totalRecords << "\n";
+        const uint64_t totalRecords = totalMftSize / mftRecordSize;
 
-        // Batch processing buffer for scanning the MFT records (8MB)
-        const size_t mftScanBatchSizeInRecords = (8 * 1024 * 1024) / mftRecordSize;
-        std::vector<char> batchBuffer(mftScanBatchSizeInRecords * mftRecordSize);
+#ifdef KERYTHING_ENABLE_LOGGING
+        std::cerr << "MFT consists of " << mftRuns.size() << " fragments.\n"
+                  << "Total MFT Records: " << totalRecords << "\n";
+#endif
 
-        NtfsDatabase db{};
-        db.records.reserve(NtfsDatabase::kRecordsPerIpcChunk);
-        db.stringPool.reserve(NtfsDatabase::kTargetIpcBufferSizeMB);
-        db.totalStringPoolLength = 0;
+        const uint64_t mftScanBatchSizeInRecords = kBatchSizeBytes / mftRecordSize;
 
-        uint64_t scannedRecords = 0;
+        std::vector<MftBatchTask> tasks;
+        for (const auto& run : mftRuns) {
+            const uint64_t runOffset = run.logicalClusterNumber * bytesPerCluster;
+            const uint64_t runStartIndex = (run.virtualClusterNumber * bytesPerCluster) / mftRecordSize;
+            if (runStartIndex >= totalRecords) {
+                continue;
+            }
+
+            uint64_t recordsInRun = (run.length * bytesPerCluster) / mftRecordSize;
+            recordsInRun = std::min(recordsInRun, totalRecords - runStartIndex);
+
+            for (uint64_t r = 0; r < recordsInRun; r += mftScanBatchSizeInRecords) {
+                const uint64_t toRead = std::min(mftScanBatchSizeInRecords, recordsInRun - r);
+                tasks.push_back(MftBatchTask{
+                    .diskOffset = runOffset + (r * mftRecordSize),
+                    .startRecordIndex = runStartIndex + r,
+                    .recordCount = toRead
+                });
+            }
+        }
 
         if (onProgress) {
             onProgress(Protocol::ScanProgress{
@@ -792,120 +947,202 @@ namespace NtfsScannerEngine {
             });
         }
 
-        // Step 3: Collect all valid records.
-        for (const auto& run : mftRuns) {
-            if (shouldCancel && shouldCancel()) {
-                return false;
-            }
+        const uint32_t workerCount = (!options.deviceIsRotational &&
+                                      totalRecords >= kMinRecordsForParallelScan &&
+                                      tasks.size() > 1)
+            ? static_cast<uint32_t>(std::min<std::size_t>(
+                  tasks.size(),
+                  std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1u, kMaxParallelWorkers)))
+            : 1u;
 
-            uint64_t runOffset = run.logicalClusterNumber * bytesPerCluster;
-            uint64_t recordsInRun = (run.length * bytesPerCluster) / mftRecordSize;
+        std::mutex emitMutex;
+        std::mutex progressMutex;
+        std::mutex errorMutex;
+        uint32_t globalStringPoolLength = 0;
+        uint64_t lastReportedProcessed = 0;
 
-            // Starting index for this specific fragment/run
-            uint64_t runStartIndex = (run.virtualClusterNumber * bytesPerCluster) / mftRecordSize;
+        std::atomic_size_t nextTask{0};
+        std::atomic_uint64_t scannedRecords{0};
+        std::atomic_bool sharedAbort{false};
+        QString firstError;
 
-            for (uint64_t r = 0; r < recordsInRun; r += mftScanBatchSizeInRecords) {
+        std::vector<std::unordered_map<uint64_t, std::vector<ExtensionFileInfo>>> workerExtensions(workerCount);
+
+        auto runWorker = [&](uint32_t workerIdx) {
+            std::vector<char> batchBuffer(static_cast<std::size_t>(mftScanBatchSizeInRecords) * mftRecordSize);
+            std::string scratchUtf8;
+            scratchUtf8.reserve(256);
+
+            NtfsDatabase workerDb{};
+            workerDb.records.reserve(NtfsDatabase::kRecordsPerIpcChunk);
+            workerDb.stringPool.reserve(NtfsDatabase::kMaxIpcBufferSizeBytes);
+
+            while (!sharedAbort.load(std::memory_order_relaxed)) {
+                const std::size_t taskIdx = nextTask.fetch_add(1, std::memory_order_relaxed);
+                if (taskIdx >= tasks.size()) {
+                    break;
+                }
+
                 if (shouldCancel && shouldCancel()) {
-                    return false;
+                    sharedAbort.store(true, std::memory_order_relaxed);
+                    break;
                 }
 
-                uint64_t toRead = std::min(mftScanBatchSizeInRecords, recordsInRun - r);
-                disk.seekg(runOffset + (r * mftRecordSize));
+                const MftBatchTask& task = tasks[taskIdx];
+                const std::size_t bytesToRead =
+                    static_cast<std::size_t>(task.recordCount) * mftRecordSize;
 
-                const uint64_t bytesToRead = toRead * mftRecordSize;
-                if (!disk ||
-                    bytesToRead > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
-                    !readExact(
-                        disk,
-                        batchBuffer.data(),
-                        static_cast<std::streamsize>(bytesToRead))) {
-                    return reportError(
-                        onError,
-                        QStringLiteral("Failed to read NTFS MFT records from %1").arg(devicePath)
-                    );
-                }
-
-                for (uint64_t i = 0; i < toRead; ++i) {
-                    ++scannedRecords;
-
-                    if (shouldCancel && shouldCancel()) {
-                        return false;
+                if (!preadExact(disk.fd, batchBuffer.data(), bytesToRead, task.diskOffset)) {
+                    {
+                        std::lock_guard lock(errorMutex);
+                        if (firstError.isEmpty()) {
+                            firstError = QStringLiteral("Failed to read NTFS MFT records from %1").arg(devicePath);
+                        }
                     }
+                    sharedAbort.store(true, std::memory_order_relaxed);
+                    break;
+                }
 
-                    // Notify progress
-                    static constexpr uint64_t kProgressEvery = 4096; // must be power of two
-                    if (onProgress && ((scannedRecords & (kProgressEvery - 1)) == 0)) {
-                        onProgress(Protocol::ScanProgress{
-                            .phase = QStringLiteral("Reading MFT"),
-                            .unit = QStringLiteral("records"),
-                            .processed = scannedRecords,
-                            .total = totalRecords
-                        });
+                for (uint64_t i = 0; i < task.recordCount; ++i) {
+                    if ((i & kCancelCheckMask) == 0) {
+                        if (sharedAbort.load(std::memory_order_relaxed) ||
+                            (shouldCancel && shouldCancel())) {
+                            sharedAbort.store(true, std::memory_order_relaxed);
+                            break;
+                        }
                     }
 
                     char* mftRecordPtr = batchBuffer.data() + (i * mftRecordSize);
                     auto* mftRecordHeader = reinterpret_cast<MFT_RecordHeader*>(mftRecordPtr);
 
-                    // Check signature and 'In Use' flag
-                    if (std::string_view(mftRecordHeader->signature, 4) != "FILE" || !(mftRecordHeader->flags & 0x01)) {
+                    if (std::string_view(mftRecordHeader->signature, 4) != "FILE" ||
+                        !(mftRecordHeader->flags & 0x01)) {
                         continue;
                     }
 
                     applyFixups(mftRecordPtr, mftRecordSize);
-                    uint64_t mftRecordIndex = runStartIndex + r + i;
 
                     if (!processMftRecord(
                             mftRecordHeader,
                             mftRecordPtr,
                             mftRecordSize,
-                            mftRecordIndex,
-                            db,
+                            task.startRecordIndex + i,
+                            workerDb,
+                            scratchUtf8,
+                            emitMutex,
+                            globalStringPoolLength,
                             onFileRecordChunk,
                             onStringPoolChunk)) {
-                        if (onError) {
-                            onError(QStringLiteral("NTFS scan was aborted while streaming file records"));
+                        if (!shouldCancel || !shouldCancel()) {
+                            std::lock_guard lock(errorMutex);
+                            if (firstError.isEmpty()) {
+                                firstError = QStringLiteral("NTFS scan was aborted while streaming file records");
+                            }
                         }
-
-                        return false;
+                        sharedAbort.store(true, std::memory_order_relaxed);
+                        break;
                     }
+                }
+
+                if (sharedAbort.load(std::memory_order_relaxed)) {
+                    break;
+                }
+
+                const uint64_t now =
+                    scannedRecords.fetch_add(task.recordCount, std::memory_order_relaxed) + task.recordCount;
+                if (onProgress) {
+                    std::lock_guard lock(progressMutex);
+                    if (now > lastReportedProcessed) {
+                        lastReportedProcessed = now;
+                        onProgress(Protocol::ScanProgress{
+                            .phase = QStringLiteral("Reading MFT"),
+                            .unit = QStringLiteral("records"),
+                            .processed = std::min(now, totalRecords),
+                            .total = totalRecords
+                        });
+                    }
+                }
+            }
+
+            if (!sharedAbort.load(std::memory_order_relaxed)) {
+                if (!workerDb.flush(emitMutex, globalStringPoolLength, onFileRecordChunk, onStringPoolChunk)) {
+                    if (!shouldCancel || !shouldCancel()) {
+                        std::lock_guard lock(errorMutex);
+                        if (firstError.isEmpty()) {
+                            firstError = QStringLiteral("NTFS scan was aborted while flushing file records");
+                        }
+                    }
+                    sharedAbort.store(true, std::memory_order_relaxed);
+                } else {
+                    workerExtensions[workerIdx] = std::move(workerDb.extensionRecordFileInfos);
+                }
+            }
+        };
+
+        if (workerCount <= 1) {
+            runWorker(0);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(workerCount);
+            for (uint32_t i = 0; i < workerCount; ++i) {
+                workers.emplace_back(runWorker, i);
+            }
+            for (std::thread& worker : workers) {
+                if (worker.joinable()) {
+                    worker.join();
                 }
             }
         }
 
-        // Now that the whole MFT has been scanned, process records that were
-        // deferred because they used $ATTRIBUTE_LIST / extension records.
-        //
-        // This must happen before the final chunk flush, otherwise directories
-        // or files represented by extension records can be absent from the index,
-        // causing their children to resolve as mount-root entries.
-        if (!db.extensionRecordFileInfos.empty()) {
+        if (sharedAbort.load(std::memory_order_relaxed)) {
+            if (!firstError.isEmpty() && (!shouldCancel || !shouldCancel())) {
+                reportError(onError, firstError);
+            }
+            return false;
+        }
+
+        NtfsDatabase finalDb{};
+        finalDb.records.reserve(NtfsDatabase::kRecordsPerIpcChunk);
+        finalDb.stringPool.reserve(NtfsDatabase::kMaxIpcBufferSizeBytes);
+
+        for (auto& extMap : workerExtensions) {
+            for (auto& [baseIdx, entries] : extMap) {
+                auto& dst = finalDb.extensionRecordFileInfos[baseIdx];
+                dst.insert(
+                    dst.end(),
+                    std::make_move_iterator(entries.begin()),
+                    std::make_move_iterator(entries.end())
+                );
+            }
+            extMap.clear();
+        }
+
+        if (!finalDb.extensionRecordFileInfos.empty()) {
             if (!processExtensionRecords(
-                    db,
+                    finalDb,
+                    emitMutex,
+                    globalStringPoolLength,
                     onFileRecordChunk,
                     onStringPoolChunk)) {
-                if (onError) {
-                    onError(QStringLiteral("NTFS scan was aborted while streaming extension records"));
+                if (!shouldCancel || !shouldCancel()) {
+                    reportError(onError, QStringLiteral("NTFS scan was aborted while streaming extension records"));
                 }
-
                 return false;
             }
         }
 
-        // Flush remaining records
-        if (!db.flush(onFileRecordChunk, onStringPoolChunk)) {
-            if (onError) {
-                onError(QStringLiteral("NTFS scan was aborted while flushing final records"));
+        if (!finalDb.flush(emitMutex, globalStringPoolLength, onFileRecordChunk, onStringPoolChunk)) {
+            if (!shouldCancel || !shouldCancel()) {
+                reportError(onError, QStringLiteral("NTFS scan was aborted while flushing final records"));
             }
-
             return false;
         }
 
-        // Report completion
         if (onProgress) {
             onProgress(Protocol::ScanProgress{
                 .phase = QStringLiteral("Reading MFT"),
                 .unit = QStringLiteral("records"),
-                .processed = scannedRecords,
+                .processed = totalRecords,
                 .total = totalRecords
             });
         }
@@ -921,6 +1158,8 @@ namespace NtfsScannerEngine {
         uint64_t mod,
         bool isDir,
         bool isSymlink,
+        std::mutex& emitMutex,
+        uint32_t& globalStringPoolLength,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk)
     {
@@ -928,8 +1167,9 @@ namespace NtfsScannerEngine {
             return true;
         }
 
-        if (stringPool.size() + name.length() > kMaxIpcBufferSizeBytes) {
-            if (!flush(onFileRecordChunk, onStringPoolChunk)) {
+        if (records.size() >= kRecordsPerIpcChunk ||
+            stringPool.size() + name.length() > kMaxIpcBufferSizeBytes) {
+            if (!flush(emitMutex, globalStringPoolLength, onFileRecordChunk, onStringPoolChunk)) {
                 return false;
             }
         }
@@ -940,7 +1180,7 @@ namespace NtfsScannerEngine {
         rec.parentRecordIdx = 0; // Initialize to 0, will be updated later in GUI code
         rec.size = size;
         rec.modificationTime = mod;
-        rec.nameOffset = totalStringPoolLength;
+        rec.nameOffset = static_cast<uint32_t>(stringPool.size());
         rec.nameLen = static_cast<uint16_t>(name.length());
         rec.flags = 0;
 
@@ -952,44 +1192,58 @@ namespace NtfsScannerEngine {
             rec.flags |= FileRecord_IsSymlink;
         }
 
-        totalStringPoolLength += name.length();
-
         records.push_back(rec);
         stringPool.insert(stringPool.end(), name.begin(), name.end());
-
-        if (records.size() >= kRecordsPerIpcChunk) {
-            if (!flush(onFileRecordChunk, onStringPoolChunk)) {
-                return false;
-            }
-        }
 
         return true;
     }
 
     bool NtfsDatabase::flush(
+        std::mutex& emitMutex,
+        uint32_t& globalStringPoolLength,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk)
     {
-        if (!records.empty()) {
-            std::vector<FileRecord> fileRecordChunk = std::move(records);
+        if (records.empty() && stringPool.empty()) {
+            return true;
+        }
 
-            records.clear();
-            records.reserve(kRecordsPerIpcChunk);
+        std::vector<FileRecord> fileRecordChunk = std::move(records);
+        std::vector<char> stringPoolChunk = std::move(stringPool);
 
+        records.clear();
+        records.reserve(kRecordsPerIpcChunk);
+
+        stringPool.clear();
+        stringPool.reserve(kMaxIpcBufferSizeBytes);
+
+        std::lock_guard lock(emitMutex);
+
+        if (static_cast<uint64_t>(globalStringPoolLength) + stringPoolChunk.size() >
+            std::numeric_limits<uint32_t>::max()) {
+            return true;
+        }
+
+        const uint32_t globalBase = globalStringPoolLength;
+        for (FileRecord& rec : fileRecordChunk) {
+            rec.nameOffset += globalBase;
+        }
+        globalStringPoolLength += static_cast<uint32_t>(stringPoolChunk.size());
+
+        if (!fileRecordChunk.empty()) {
             if (!onFileRecordChunk(fileRecordChunk)) {
+#ifdef KERYTHING_ENABLE_LOGGING
                 std::cerr << "NTFS scan aborted by file record receiver\n";
+#endif
                 return false;
             }
         }
 
-        if (!stringPool.empty()) {
-            std::vector<char> stringPoolChunk = std::move(stringPool);
-
-            stringPool.clear();
-            stringPool.reserve(kMaxIpcBufferSizeBytes);
-
+        if (!stringPoolChunk.empty()) {
             if (!onStringPoolChunk(stringPoolChunk)) {
+#ifdef KERYTHING_ENABLE_LOGGING
                 std::cerr << "NTFS scan aborted by string pool receiver\n";
+#endif
                 return false;
             }
         }

@@ -4,15 +4,19 @@
 #include "GenericMountedScannerEngine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
+#include <condition_variable>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
@@ -26,7 +30,10 @@
 
 #include "FileRecord.h"
 #include "Protocol.h"
+
+#ifdef KERYTHING_ENABLE_LOGGING
 #include "ScopedTimer.h"
+#endif
 
 namespace GenericMountedScannerEngine {
 
@@ -34,7 +41,9 @@ namespace {
 
 constexpr uint32_t kInvalidRecordIndex = 0xFFFFFFFF;
 constexpr uint64_t kProgressEvery = 4096;
+constexpr uint32_t kEntryCancelCheckEvery = 1024;
 constexpr std::size_t kGetdentsBufferSize = 256 * 1024;
+constexpr uint32_t kMaxParallelWorkers = 8;
 
 struct LinuxDirent64 {
     ino64_t d_ino;
@@ -44,10 +53,15 @@ struct LinuxDirent64 {
     char d_name[];
 };
 
+struct DirBatchEntry {
+    uint64_t inode = 0;
+    uint32_t nameOffset = 0;
+    uint16_t nameLen = 0;
+};
+
 struct StreamState {
     std::vector<FileRecord> records;
     std::vector<char> stringPool;
-    uint32_t totalStringPoolLength = 0;
 
     static constexpr uint32_t kTargetIpcBufferSizeMB = 4;
     static constexpr uint32_t kMaxIpcBufferSizeBytes =
@@ -59,29 +73,51 @@ struct StreamState {
         kMaxIpcBufferSizeBytes / sizeof(FileRecord);
 
     bool flush(
+        std::mutex& emitMutex,
+        uint32_t& globalStringPoolLength,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk
     ) {
-        if (!records.empty()) {
-            std::vector<FileRecord> fileRecordChunk = std::move(records);
-            records.clear();
-            records.reserve(kRecordsPerIpcChunk);
+        if (records.empty() && stringPool.empty()) {
+            return true;
+        }
 
+        std::vector<FileRecord> fileRecordChunk = std::move(records);
+        std::vector<char> stringPoolChunk = std::move(stringPool);
+
+        records.clear();
+        records.reserve(kRecordsPerIpcChunk);
+
+        stringPool.clear();
+        stringPool.reserve(kMaxIpcBufferSizeBytes);
+
+        std::lock_guard lock(emitMutex);
+
+        if (static_cast<uint64_t>(globalStringPoolLength) + stringPoolChunk.size() >
+            std::numeric_limits<uint32_t>::max()) {
+            return true;
+        }
+
+        const uint32_t globalBase = globalStringPoolLength;
+        for (FileRecord& record : fileRecordChunk) {
+            record.nameOffset += globalBase;
+        }
+        globalStringPoolLength += static_cast<uint32_t>(stringPoolChunk.size());
+
+        if (!fileRecordChunk.empty()) {
             if (!onFileRecordChunk(fileRecordChunk)) {
+#ifdef KERYTHING_ENABLE_LOGGING
                 std::cerr << "[GenericMountedScannerEngine] scan aborted by file record receiver\n";
+#endif
                 return false;
             }
         }
 
-        if (!stringPool.empty()) {
-            std::vector<char> stringPoolChunk = std::move(stringPool);
-            totalStringPoolLength += static_cast<uint32_t>(stringPoolChunk.size());
-
-            stringPool.clear();
-            stringPool.reserve(kMaxIpcBufferSizeBytes);
-
+        if (!stringPoolChunk.empty()) {
             if (!onStringPoolChunk(stringPoolChunk)) {
+#ifdef KERYTHING_ENABLE_LOGGING
                 std::cerr << "[GenericMountedScannerEngine] scan aborted by string pool receiver\n";
+#endif
                 return false;
             }
         }
@@ -96,6 +132,8 @@ struct StreamState {
         uint64_t size,
         uint64_t modificationTime,
         uint8_t flags,
+        std::mutex& emitMutex,
+        uint32_t& globalStringPoolLength,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk
     ) {
@@ -103,14 +141,9 @@ struct StreamState {
             return true;
         }
 
-        if (totalStringPoolLength + stringPool.size() + name.size() >
-            std::numeric_limits<uint32_t>::max()) {
-            return true;
-        }
-
         if (records.size() >= kRecordsPerIpcChunk ||
             stringPool.size() + name.size() >= kMaxIpcBufferSizeBytes) {
-            if (!flush(onFileRecordChunk, onStringPoolChunk)) {
+            if (!flush(emitMutex, globalStringPoolLength, onFileRecordChunk, onStringPoolChunk)) {
                 return false;
             }
         }
@@ -121,7 +154,7 @@ struct StreamState {
         record.parentRecordIdx = kInvalidRecordIndex;
         record.size = size;
         record.modificationTime = modificationTime;
-        record.nameOffset = totalStringPoolLength + static_cast<uint32_t>(stringPool.size());
+        record.nameOffset = static_cast<uint32_t>(stringPool.size());
         record.nameLen = static_cast<uint16_t>(name.size());
         record.flags = flags;
 
@@ -135,6 +168,86 @@ struct StreamState {
 struct PendingDirectory {
     std::string path;
     uint64_t inode = 0;
+};
+
+struct SharedDirQueue {
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::vector<PendingDirectory> stack;
+    std::size_t activeWorkers = 0;
+    std::size_t maxPendingDirectories = 0;
+    bool abort = false;
+
+    bool pop(PendingDirectory& out)
+    {
+        std::unique_lock lock(mutex);
+        while (true) {
+            if (abort) {
+                return false;
+            }
+
+            if (!stack.empty()) {
+                out = std::move(stack.back());
+                stack.pop_back();
+                ++activeWorkers;
+                return true;
+            }
+
+            if (activeWorkers == 0) {
+                return false;
+            }
+
+            cv.wait(lock);
+        }
+    }
+
+    void pushBatch(std::vector<PendingDirectory>& localDirs)
+    {
+        if (localDirs.empty()) {
+            return;
+        }
+
+        {
+            std::lock_guard lock(mutex);
+            if (abort) {
+                localDirs.clear();
+                return;
+            }
+
+            for (PendingDirectory& dir : localDirs) {
+                stack.push_back(std::move(dir));
+            }
+            maxPendingDirectories = std::max(maxPendingDirectories, stack.size());
+        }
+
+        localDirs.clear();
+        cv.notify_all();
+    }
+
+    void finishOne()
+    {
+        bool done = false;
+        {
+            std::lock_guard lock(mutex);
+            if (activeWorkers > 0) {
+                --activeWorkers;
+            }
+            done = (activeWorkers == 0 && stack.empty());
+        }
+
+        if (done) {
+            cv.notify_all();
+        }
+    }
+
+    void requestAbort()
+    {
+        {
+            std::lock_guard lock(mutex);
+            abort = true;
+        }
+        cv.notify_all();
+    }
 };
 
 void reportError(const ScannerHelper::ErrorCallback& onError, const QString& message)
@@ -244,7 +357,7 @@ std::unordered_set<std::string> nestedMountPointsForRoot(const std::string& root
     return nestedMountPoints;
 }
 
-uint8_t flagsFromMode(mode_t mode)
+uint8_t flagsFromMode(uint16_t mode)
 {
     uint8_t flags = 0;
 
@@ -259,18 +372,9 @@ uint8_t flagsFromMode(mode_t mode)
     return flags;
 }
 
-uint64_t mtimeSecondsFromStat(const struct stat& st)
-{
-#if defined(__APPLE__)
-    return static_cast<uint64_t>(st.st_mtimespec.tv_sec);
-#else
-    return static_cast<uint64_t>(st.st_mtim.tv_sec);
-#endif
-}
-
 bool shouldSkipName(const char* name)
 {
-    return std::strcmp(name, ".") == 0 || std::strcmp(name, "..") == 0;
+    return name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'));
 }
 
 std::string childPath(const std::string& parent, std::string_view name)
@@ -292,14 +396,13 @@ std::string childPath(const std::string& parent, std::string_view name)
 }
 
 struct ScanStats {
-    uint64_t openedDirectories = 0;
-    uint64_t failedDirectoryOpens = 0;
-    uint64_t getdentsCalls = 0;
-    uint64_t getdentsFailures = 0;
-    uint64_t statFailures = 0;
-    uint64_t skippedCrossDeviceDirectories = 0;
-    uint64_t skippedNestedMountPoints = 0;
-    std::size_t maxPendingDirectories = 0;
+    std::atomic_uint64_t openedDirectories{0};
+    std::atomic_uint64_t failedDirectoryOpens{0};
+    std::atomic_uint64_t getdentsCalls{0};
+    std::atomic_uint64_t getdentsFailures{0};
+    std::atomic_uint64_t statFailures{0};
+    std::atomic_uint64_t skippedCrossDeviceDirectories{0};
+    std::atomic_uint64_t skippedNestedMountPoints{0};
 };
 
 } // namespace
@@ -310,9 +413,12 @@ bool scanMountedDevice(
     const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk,
     const ScannerHelper::ErrorCallback& onError,
     const ScannerHelper::CancelCallback& shouldCancel,
-    const ScannerHelper::ProgressCallback& onProgress
+    const ScannerHelper::ProgressCallback& onProgress,
+    const ScanOptions& options
 ) {
+#ifdef KERYTHING_ENABLE_LOGGING
     ScopedTimer totalTimer(("[GenericMountedScannerEngine] total mounted scan for " + primaryMountPoint).toStdString());
+#endif
 
     if (primaryMountPoint.trimmed().isEmpty()) {
         reportError(onError, QStringLiteral("generic mounted scanner requires a mount point"));
@@ -322,219 +428,347 @@ bool scanMountedDevice(
     const QByteArray encodedMountPoint = QFile::encodeName(primaryMountPoint);
     const std::string rootPath = normalizePath(encodedMountPoint.constData());
 
-    struct stat rootStat {};
-    if (::lstat(rootPath.c_str(), &rootStat) != 0) {
+    struct statx rootStx {};
+    if (::statx(AT_FDCWD,
+                rootPath.c_str(),
+                AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC,
+                STATX_TYPE | STATX_INO | STATX_MTIME,
+                &rootStx) != 0) {
         reportError(
             onError,
-            QStringLiteral("lstat failed for mount point %1: %2")
+            QStringLiteral("statx failed for mount point %1: %2")
                 .arg(primaryMountPoint, QString::fromLocal8Bit(std::strerror(errno)))
         );
         return false;
     }
 
-    if (!S_ISDIR(rootStat.st_mode)) {
+    if (!S_ISDIR(rootStx.stx_mode)) {
         reportError(onError, QStringLiteral("mount point is not a directory: %1").arg(primaryMountPoint));
         return false;
     }
 
-    const dev_t rootDev = rootStat.st_dev;
-    const uint64_t rootInode = static_cast<uint64_t>(rootStat.st_ino);
+    const uint32_t rootDevMajor = rootStx.stx_dev_major;
+    const uint32_t rootDevMinor = rootStx.stx_dev_minor;
+    const uint64_t rootInode = static_cast<uint64_t>(rootStx.stx_ino);
     const auto nestedMountPoints = nestedMountPointsForRoot(rootPath);
+    const bool hasNestedMountPoints = !nestedMountPoints.empty();
 
-    StreamState stream;
-    stream.records.reserve(StreamState::kRecordsPerIpcChunk);
-    stream.stringPool.reserve(StreamState::kMaxIpcBufferSizeBytes);
+    std::mutex emitMutex;
+    uint32_t globalStringPoolLength = 0;
 
-    if (!stream.addRecord(
-            rootInode,
-            rootInode,
-            std::string_view{},
-            0,
-            mtimeSecondsFromStat(rootStat),
-            FileRecord_IsDir,
-            onFileRecordChunk,
-            onStringPoolChunk)) {
-        return false;
+    {
+        StreamState rootStream;
+        rootStream.records.reserve(1);
+        if (!rootStream.addRecord(
+                rootInode,
+                rootInode,
+                std::string_view{},
+                0,
+                static_cast<uint64_t>(rootStx.stx_mtime.tv_sec),
+                FileRecord_IsDir,
+                emitMutex,
+                globalStringPoolLength,
+                onFileRecordChunk,
+                onStringPoolChunk) ||
+            !rootStream.flush(
+                emitMutex,
+                globalStringPoolLength,
+                onFileRecordChunk,
+                onStringPoolChunk)) {
+            return false;
+        }
     }
 
-    std::vector<PendingDirectory> stack;
-    stack.push_back(PendingDirectory{
+    SharedDirQueue queue;
+    queue.stack.push_back(PendingDirectory{
         .path = rootPath,
         .inode = rootInode
     });
+    queue.maxPendingDirectories = 1;
 
-    uint64_t processed = 0;
-
-    std::vector<char> buffer(kGetdentsBufferSize);
+    std::atomic_uint64_t processed{0};
+    std::atomic_bool aborted{false};
+    std::mutex progressMutex;
+    uint64_t lastReportedProcessed = 0;
     ScanStats stats;
-    stats.maxPendingDirectories = stack.size();
 
-    while (!stack.empty()) {
-        if (shouldCancel && shouldCancel()) {
-            return false;
-        }
+    const uint32_t workerCount = options.deviceIsRotational
+        ? 1u
+        : std::clamp<uint32_t>(std::thread::hardware_concurrency(), 1u, kMaxParallelWorkers);
 
-        PendingDirectory current = std::move(stack.back());
-        stack.pop_back();
+    auto runWorker = [&]() {
+        StreamState stream;
+        stream.records.reserve(StreamState::kRecordsPerIpcChunk);
+        stream.stringPool.reserve(StreamState::kMaxIpcBufferSizeBytes);
 
-        const int dirFd = ::open(
-            current.path.c_str(),
-            O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
-        );
+        std::vector<char> buffer(kGetdentsBufferSize);
+        std::vector<DirBatchEntry> batch;
+        batch.reserve(1024);
+        std::vector<PendingDirectory> localSubdirs;
+        localSubdirs.reserve(64);
 
-        if (dirFd < 0) {
-            ++stats.failedDirectoryOpens;
-            continue;
-        }
+        uint64_t localOpenedDirs = 0;
+        uint64_t localFailedOpens = 0;
+        uint64_t localGetdentsCalls = 0;
+        uint64_t localGetdentsFailures = 0;
+        uint64_t localStatFailures = 0;
+        uint64_t localSkippedCrossDev = 0;
+        uint64_t localSkippedNested = 0;
+        uint32_t entriesSinceCancelCheck = 0;
 
-        ++stats.openedDirectories;
+        PendingDirectory current;
+        while (queue.pop(current)) {
+            struct ActiveGuard {
+                SharedDirQueue& q;
+                ~ActiveGuard() { q.finishOne(); }
+            } activeGuard{queue};
 
-        while (true) {
-            if (shouldCancel && shouldCancel()) {
-                ::close(dirFd);
-                return false;
+            if (aborted.load(std::memory_order_relaxed)) {
+                break;
             }
 
-            const int nread = static_cast<int>(
-                ::syscall(SYS_getdents64, dirFd, buffer.data(), buffer.size())
+            if (shouldCancel && shouldCancel()) {
+                aborted.store(true, std::memory_order_relaxed);
+                queue.requestAbort();
+                break;
+            }
+
+            const int dirFd = ::open(
+                current.path.c_str(),
+                O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW
             );
 
-            ++stats.getdentsCalls;
-
-            if (nread < 0) {
-                ++stats.getdentsFailures;
-                break;
+            if (dirFd < 0) {
+                ++localFailedOpens;
+                continue;
             }
 
-            if (nread == 0) {
-                break;
-            }
+            ++localOpenedDirs;
+            uint64_t dirProcessedDelta = 0;
 
-            for (int pos = 0; pos < nread; ) {
-                const auto* entry = reinterpret_cast<const LinuxDirent64*>(buffer.data() + pos);
-                pos += entry->d_reclen;
+            while (!aborted.load(std::memory_order_relaxed)) {
+                const long nreadLong =
+                    ::syscall(SYS_getdents64, dirFd, buffer.data(), buffer.size());
 
-                const char* name = entry->d_name;
-                if (!name || shouldSkipName(name)) {
-                    continue;
+                ++localGetdentsCalls;
+
+                if (nreadLong < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    ++localGetdentsFailures;
+                    break;
                 }
 
-                struct stat st {};
-                if (::fstatat(dirFd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) {
-                    ++stats.statFailures;
-                    continue;
+                if (nreadLong == 0) {
+                    break;
                 }
 
-                const bool isDirectory = S_ISDIR(st.st_mode);
+                const int nread = static_cast<int>(nreadLong);
+                batch.clear();
 
-                /*
-                 * Skip entries that belong to another mounted filesystem.
-                 *
-                 * st_dev catches normal filesystem boundaries such as /proc, /dev,
-                 * /sys, and another disk mounted under this tree.
-                 *
-                 * mountinfo catches bind mounts, including bind mounts that may
-                 * have the same st_dev as the root filesystem.
-                 *
-                 * Build the absolute child path only for directories. Files do not
-                 * need it, and avoiding this allocation matters on trees with
-                 * millions of entries.
-                 */
-                std::string absoluteChildPath;
-                if (isDirectory) {
-                    if (st.st_dev != rootDev) {
-                        ++stats.skippedCrossDeviceDirectories;
+                for (int pos = 0; pos < nread; ) {
+                    const auto* entry = reinterpret_cast<const LinuxDirent64*>(buffer.data() + pos);
+                    const int reclen = entry->d_reclen;
+                    if (reclen <= 0 || pos + reclen > nread) {
+                        break;
+                    }
+
+                    const char* name = entry->d_name;
+                    if (name[0] != '\0' && !shouldSkipName(name)) {
+                        const std::size_t maxNameBytes =
+                            static_cast<std::size_t>(reclen - offsetof(LinuxDirent64, d_name));
+                        const std::size_t nameLen = ::strnlen(name, maxNameBytes);
+                        if (nameLen > 0 && nameLen <= std::numeric_limits<uint16_t>::max()) {
+                            batch.push_back(DirBatchEntry{
+                                .inode = static_cast<uint64_t>(entry->d_ino),
+                                .nameOffset = static_cast<uint32_t>(pos + offsetof(LinuxDirent64, d_name)),
+                                .nameLen = static_cast<uint16_t>(nameLen)
+                            });
+                        }
+                    }
+
+                    pos += reclen;
+                }
+
+                // Sort directory entries by inode number before statx() so inode
+                // table lookups hit disk/page-cache sequentially instead of randomly.
+                if (batch.size() > 1) {
+                    std::sort(batch.begin(), batch.end(),
+                              [](const DirBatchEntry& a, const DirBatchEntry& b) {
+                                  return a.inode < b.inode;
+                              });
+                }
+
+                for (const DirBatchEntry& item : batch) {
+                    ++entriesSinceCancelCheck;
+                    if ((entriesSinceCancelCheck & (kEntryCancelCheckEvery - 1)) == 0) {
+                        if (aborted.load(std::memory_order_relaxed) ||
+                            (shouldCancel && shouldCancel())) {
+                            aborted.store(true, std::memory_order_relaxed);
+                            queue.requestAbort();
+                            break;
+                        }
+                    }
+
+                    const char* name = buffer.data() + item.nameOffset;
+
+                    struct statx stx {};
+                    if (::statx(dirFd,
+                                name,
+                                AT_SYMLINK_NOFOLLOW | AT_STATX_DONT_SYNC,
+                                STATX_TYPE | STATX_INO | STATX_SIZE | STATX_MTIME,
+                                &stx) != 0) {
+                        ++localStatFailures;
                         continue;
                     }
 
-                    absoluteChildPath = childPath(current.path, name);
+                    const bool isDirectory = S_ISDIR(stx.stx_mode);
+                    const std::string_view nameView(name, item.nameLen);
 
-                    if (nestedMountPoints.contains(normalizePath(absoluteChildPath))) {
-                        ++stats.skippedNestedMountPoints;
-                        continue;
-                    }
-                }
-
-                const std::string_view nameView(name);
-                const uint8_t flags = flagsFromMode(st.st_mode);
-
-                if (!stream.addRecord(
-                        static_cast<uint64_t>(st.st_ino),
-                        current.inode,
-                        nameView,
-                        S_ISREG(st.st_mode) ? static_cast<uint64_t>(st.st_size) : 0,
-                        mtimeSecondsFromStat(st),
-                        flags,
-                        onFileRecordChunk,
-                        onStringPoolChunk)) {
-                    ::close(dirFd);
-                    return false;
+                    std::string absoluteChildPath;
+                    if (isDirectory) {
+                        if (stx.stx_dev_major != rootDevMajor ||
+                            stx.stx_dev_minor != rootDevMinor) {
+                            ++localSkippedCrossDev;
+                            continue;
                         }
 
-                ++processed;
+                        absoluteChildPath = childPath(current.path, nameView);
 
-                if (onProgress && ((processed & (kProgressEvery - 1)) == 0)) {
-                    onProgress(Protocol::ScanProgress{
-                        .phase = QStringLiteral("Scanning files"),
-                        .unit = QStringLiteral("objects"),
-                        .processed = processed,
-                        .total = 0
-                    });
+                        if (hasNestedMountPoints && nestedMountPoints.contains(absoluteChildPath)) {
+                            ++localSkippedNested;
+                            continue;
+                        }
+                    }
+
+                    const uint8_t flags = flagsFromMode(stx.stx_mode);
+
+                    if (!stream.addRecord(
+                            static_cast<uint64_t>(stx.stx_ino),
+                            current.inode,
+                            nameView,
+                            S_ISREG(stx.stx_mode) ? static_cast<uint64_t>(stx.stx_size) : 0,
+                            static_cast<uint64_t>(stx.stx_mtime.tv_sec),
+                            flags,
+                            emitMutex,
+                            globalStringPoolLength,
+                            onFileRecordChunk,
+                            onStringPoolChunk)) {
+                        aborted.store(true, std::memory_order_relaxed);
+                        queue.requestAbort();
+                        break;
+                    }
+
+                    ++dirProcessedDelta;
+
+                    if (isDirectory) {
+                        localSubdirs.push_back(PendingDirectory{
+                            .path = std::move(absoluteChildPath),
+                            .inode = static_cast<uint64_t>(stx.stx_ino)
+                        });
+                    }
                 }
+            }
 
-                if (!isDirectory) {
-                    continue;
+            ::close(dirFd);
+
+            if (!localSubdirs.empty() && !aborted.load(std::memory_order_relaxed)) {
+                queue.pushBatch(localSubdirs);
+            } else {
+                localSubdirs.clear();
+            }
+
+            if (dirProcessedDelta > 0) {
+                const uint64_t prev = processed.fetch_add(dirProcessedDelta, std::memory_order_relaxed);
+                const uint64_t now = prev + dirProcessedDelta;
+                if (onProgress && (prev / kProgressEvery) != (now / kProgressEvery)) {
+                    std::lock_guard lock(progressMutex);
+                    if (now > lastReportedProcessed) {
+                        lastReportedProcessed = now;
+                        onProgress(Protocol::ScanProgress{
+                            .phase = QStringLiteral("Scanning files"),
+                            .unit = QStringLiteral("objects"),
+                            .processed = now,
+                            .total = 0
+                        });
+                    }
                 }
-
-                stack.push_back(PendingDirectory{
-                    .path = std::move(absoluteChildPath),
-                    .inode = static_cast<uint64_t>(st.st_ino)
-                });
-
-                stats.maxPendingDirectories = std::max(
-                    stats.maxPendingDirectories,
-                    stack.size()
-                );
             }
         }
 
-        ::close(dirFd);
+        if (!aborted.load(std::memory_order_relaxed)) {
+            if (!stream.flush(
+                    emitMutex,
+                    globalStringPoolLength,
+                    onFileRecordChunk,
+                    onStringPoolChunk)) {
+                aborted.store(true, std::memory_order_relaxed);
+                queue.requestAbort();
+            }
+        }
+
+        stats.openedDirectories.fetch_add(localOpenedDirs, std::memory_order_relaxed);
+        stats.failedDirectoryOpens.fetch_add(localFailedOpens, std::memory_order_relaxed);
+        stats.getdentsCalls.fetch_add(localGetdentsCalls, std::memory_order_relaxed);
+        stats.getdentsFailures.fetch_add(localGetdentsFailures, std::memory_order_relaxed);
+        stats.statFailures.fetch_add(localStatFailures, std::memory_order_relaxed);
+        stats.skippedCrossDeviceDirectories.fetch_add(localSkippedCrossDev, std::memory_order_relaxed);
+        stats.skippedNestedMountPoints.fetch_add(localSkippedNested, std::memory_order_relaxed);
+    };
+
+    if (workerCount <= 1) {
+        runWorker();
+    } else {
+        std::vector<std::thread> workers;
+        workers.reserve(workerCount);
+        for (uint32_t i = 0; i < workerCount; ++i) {
+            workers.emplace_back(runWorker);
+        }
+        for (std::thread& worker : workers) {
+            if (worker.joinable()) {
+                worker.join();
+            }
+        }
     }
 
-    if (!stream.flush(onFileRecordChunk, onStringPoolChunk)) {
+    if (aborted.load(std::memory_order_relaxed)) {
         return false;
     }
 
+    const uint64_t totalProcessed = processed.load(std::memory_order_relaxed);
     if (onProgress) {
         onProgress(Protocol::ScanProgress{
             .phase = QStringLiteral("Scanning files"),
             .unit = QStringLiteral("objects"),
-            .processed = processed,
-            .total = processed
+            .processed = totalProcessed,
+            .total = totalProcessed
         });
     }
 
 #ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "[GenericMountedScannerEngine] emitted stringPoolBytes="
-              << stream.totalStringPoolLength
+    std::cerr << "[GenericMountedScannerEngine] workers="
+              << workerCount
+              << " emitted stringPoolBytes="
+              << globalStringPoolLength
               << " recordsProcessed="
-              << processed
+              << totalProcessed
               << " openedDirectories="
-              << stats.openedDirectories
+              << stats.openedDirectories.load()
               << " failedDirectoryOpens="
-              << stats.failedDirectoryOpens
+              << stats.failedDirectoryOpens.load()
               << " getdentsCalls="
-              << stats.getdentsCalls
+              << stats.getdentsCalls.load()
               << " getdentsFailures="
-              << stats.getdentsFailures
+              << stats.getdentsFailures.load()
               << " statFailures="
-              << stats.statFailures
+              << stats.statFailures.load()
               << " skippedCrossDeviceDirectories="
-              << stats.skippedCrossDeviceDirectories
+              << stats.skippedCrossDeviceDirectories.load()
               << " skippedNestedMountPoints="
-              << stats.skippedNestedMountPoints
+              << stats.skippedNestedMountPoints.load()
               << " maxPendingDirectories="
-              << stats.maxPendingDirectories
+              << queue.maxPendingDirectories
               << "\n";
 #endif
 

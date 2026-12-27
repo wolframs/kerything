@@ -56,9 +56,11 @@ Q_SIGNALS:
 
 private:
     bool emitChunkFrame(const std::shared_ptr<ScanJob>& jobRef, QByteArray frame);
+    void emitErrorOnce(quint32 requestId, const QString& errorText);
 
     std::shared_ptr<ScanBackpressure> backpressure_;
     std::shared_ptr<ScanJob> currentJob_;
+    std::atomic_bool errorEmitted_{false};
 };
 
 #endif // KERYTHINGD_SCANNERWORKER_H

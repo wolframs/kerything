@@ -17,7 +17,6 @@
 #include <QLocalSocket>
 #include <QHash>
 #include <QSet>
-#include <QThread>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -73,13 +72,34 @@ public:
 Q_SIGNALS:
     void disconnected(ClientConnection* connection);
     void liveUpdateDevicesChanged();
+    void scanRequested(
+        ClientConnection* connection,
+        std::shared_ptr<ScanJob> job,
+        std::shared_ptr<ScanBackpressure> backpressure
+    );
+    void scanCancelRequested(ClientConnection* connection, quint32 requestId);
+
+public Q_SLOTS:
+    void onScanStarted(
+        quint32 requestId,
+        const QString& deviceId,
+        const QString& devNode,
+        const QString& fsType,
+        const QString& label,
+        const QStringList& mountPoints,
+        const QString& primaryMountPoint
+    );
+    void onScanProgress(quint32 requestId, const Protocol::ScanProgress& progress);
+    void onScanChunkFrameReady(quint32 requestId, const QByteArray& frame);
+    void onScanCompleted(quint32 requestId, const QString& deviceId, const QString& devNode, const QString& fsType);
+    void onScanCancelled(quint32 requestId, const QString& deviceId);
+    void onScanError(quint32 requestId, const QString& errorText);
 
 private Q_SLOTS:
     void onReadyRead();
     void onBytesWritten(qint64 bytes);
     void onSocketError(QLocalSocket::LocalSocketError error);
     void onDisconnected();
-    void onScanChunkFrameReady(quint32 requestId, const QByteArray& frame);
 
 private:
     void handleFrame(const Protocol::MessageHeader& header, const QByteArray& payload);
@@ -97,8 +117,6 @@ private:
     SocketFramer framer_;
 
     std::shared_ptr<ScanBackpressure> backpressure_;
-    QThread scanThread_;
-    ScannerWorker* scannerWorker_ = nullptr;
 
     QHash<quint32, std::shared_ptr<ScanJob>> activeJobs_;
     QSet<QString> liveUpdateDeviceIds_;

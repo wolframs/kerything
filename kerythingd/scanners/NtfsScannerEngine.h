@@ -4,6 +4,7 @@
 #ifndef KERYTHINGD_NTFSSCANNERENGINE_H
 #define KERYTHINGD_NTFSSCANNERENGINE_H
 
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -13,6 +14,10 @@
 #include "../ScannerHelper.h"
 
 namespace NtfsScannerEngine {
+
+    struct ScanOptions {
+        bool deviceIsRotational = false;
+    };
 
     /**
      * NTFS structures must be byte-aligned because they represent raw data on disk.
@@ -225,19 +230,6 @@ namespace NtfsScannerEngine {
         // Calculate how many full records fit in that byte limit
         static constexpr uint32_t kRecordsPerIpcChunk = kMaxIpcBufferSizeBytes / sizeof(FileRecord);
 
-        /**
-         * Adds a file or directory record to the database.
-         *
-         * @param name The name of the file or directory.
-         * @param mftIndex The MFT (Master File Table) index of the file or directory.
-         * @param parentMftIndex The MFT index of the parent directory.
-         * @param size The size of the file in bytes.
-         * @param mod The last modification time of the file or directory, represented as a timestamp.
-         * @param isDir A flag indicating whether the entry is a directory.
-         * @param isSymlink A flag indicating whether the entry is a symbolic link.
-         * @param onFileRecordChunk A callback function to handle file record chunk processing.
-         * @param onStringPoolChunk A callback function to handle string pool chunk processing.
-         */
         bool add(
             std::string_view name,
             uint64_t mftIndex,
@@ -246,23 +238,14 @@ namespace NtfsScannerEngine {
             uint64_t mod,
             bool isDir,
             bool isSymlink,
+            std::mutex& emitMutex,
+            uint32_t& globalStringPoolLength,
             const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
             const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk);
 
-        /**
-         * Flushes pending file records and string pool data by invoking the provided callback functions.
-         *
-         * Transfers the current file records and strings from the internal buffers to the respective
-         * callbacks for further processing. After the transfer, the buffers are cleared and resized
-         * for subsequent operations.
-         *
-         * @param onFileRecordChunk A callback function to handle processing of a chunk of file records.
-         *                          Returns false to indicate an error or to abort the operation.
-         * @param onStringPoolChunk A callback function to handle processing of a chunk of string pool data.
-         *                          Returns false to indicate an error or to abort the operation.
-         * @return True if both callbacks successfully processed their respective chunks; otherwise, false.
-         */
         bool flush(
+            std::mutex& emitMutex,
+            uint32_t& globalStringPoolLength,
             const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
             const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk);
     };
@@ -270,137 +253,47 @@ namespace NtfsScannerEngine {
      * END structs used for building FileRecords
      */
 
-    /**
-     * Reports an error by logging the message to the standard error output
-     * and invoking the provided error callback, if available.
-     *
-     * @param onError A callback invoked when an error occurs. If not provided, the error
-     *                is only logged to the console.
-     * @param message The error message to log and send to the callback.
-     * @return Always returns false to indicate an error occurred.
-     */
     bool reportError(const ScannerHelper::ErrorCallback& onError, const QString& message);
 
-    /**
-     * Reads an exact amount of bytes from the given input stream into the provided buffer.
-     * Ensures that the number of bytes read matches the requested size.
-     *
-     * @param disk The input stream from which data is to be read.
-     * @param data The buffer where the read data will be stored.
-     * @param size The number of bytes to read from the stream.
-     * @return True if the exact number of bytes specified by size was successfully read, otherwise false.
-     */
-    bool readExact(std::ifstream& disk, char* data, std::streamsize size);
-
-    /**
-     * Scans an NTFS device to process its Master File Table (MFT), extracting metadata and file information.
-     *
-     * This method attempts to open and scan the specified NTFS device. It processes the MFT records
-     * in chunks, handles errors, allows cancellation, and reports progress via provided callbacks.
-     *
-     * @param devicePath The path to the target device partition (e.g., "/dev/sdc2"). Must have proper permissions.
-     * @param onFileRecordChunk Callback invoked for each processed chunk of MFT records.
-     *                          Receives data about the processed files or records.
-     * @param onStringPoolChunk Callback invoked for each processed chunk of the string pool which stores file names.
-     *                          Receives data about the processed string pool entries.
-     * @param onError Callback invoked when errors occur during the scan.
-     * @param shouldCancel Callback consulted to check if the scanning process should be canceled.
-     *                     The function terminates early if this callback returns true.
-     * @param onProgress Callback for reporting scan progress, typically represented as a percentage
-     *                   indicating how much of the MFT has been processed.
-     * @return Returns true if the scan completes successfully; otherwise, returns false if an error occurs
-     *         or if the device is not a valid NTFS partition.
-     */
     bool scanDevice(const QString& devicePath,
                     const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
                     const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk,
                     const ScannerHelper::ErrorCallback& onError,
                     const ScannerHelper::CancelCallback& shouldCancel,
-                    const ScannerHelper::ProgressCallback& onProgress);
+                    const ScannerHelper::ProgressCallback& onProgress,
+                    const ScanOptions& options = {});
 
-    /**
-     * The MFT itself is a file ($MFT) and can be fragmented.
-     * This function decodes "Data Runs" (compressed byte streams) to find where the MFT fragments are
-     * located physically on the disk.
-     *
-     * NTFS Data Runs describe the mapping between Virtual Cluster Numbers (VCNs) and Logical Cluster Numbers (LCNs),
-     * and this method extracts these mappings into a list of runs for use in subsequent operations.
-     *
-     * @param buffer A pointer to the buffer containing the NTFS attribute data. This buffer should contain
-     *               the raw attribute including the attribute header and the Data Runs.
-     * @param attrOffset The offset, in bytes, within the buffer where the attribute starts. The Data Runs are
-     *                   expected to begin at a specific offset relative to this base position.
-     * @param recordSize The size of the MFT record buffer containing the attribute.
-     * @param mftRuns A reference to a vector where the parsed MFT runs will be stored. Each run represents
-     *                a mapping from a Virtual Cluster Number (VCN) to a Logical Cluster Number (LCN).
-     */
     bool parseMftRuns(char* buffer, uint32_t attrOffset, uint32_t recordSize, std::vector<MftRun>& mftRuns);
 
-    /**
-     * NTFS Fixups (Update Sequence Array):
-     * To detect partial writes, NTFS saves the last 2 bytes of every 512-byte
-     * sector into an array and replaces them with a "sequence number".
-     * Before reading, we must "fix" the sectors by putting the original bytes back.
-     *
-     * Applies the fixup procedure to a given MFT record buffer. The fixup process replaces
-     * the last 2 bytes of each sector in the record with their correct values, based
-     * on the update sequence array. This ensures integrity and consistency of the record.
-     *
-     * @param buffer Pointer to the buffer containing the MFT record data.
-     * @param recordSize The size of the MFT record in bytes, used to calculate sector boundaries.
-     */
     void applyFixups(char* buffer, uint32_t recordSize);
 
-    /**
-     * Processes a Master File Table (MFT) record, extracting metadata and attributes,
-     * and determines whether the record can be finalized immediately or requires additional processing.
-     *
-     * @param header Pointer to the MFT record header, containing metadata and attribute references.
-     * @param buffer Raw binary data representing the content of the MFT record.
-     * @param mftRecordSize The fixed size of this MFT record buffer.
-     * @param mftxInex The index of the current MFT record being processed.
-     * @param db Reference to the NtfsDatabase for storing file records and string pool.
-     * @param onFileRecordChunk Callback function to handle file record chunks.
-     * @param onStringPoolChunk Callback function to handle string pool chunks.
-     */
     bool processMftRecord(
         MFT_RecordHeader* header,
         char* buffer,
         uint32_t mftRecordSize,
-        uint64_t mftxInex,
+        uint64_t mftIndex,
         NtfsDatabase& db,
+        std::string& scratchUtf8,
+        std::mutex& emitMutex,
+        uint32_t& globalStringPoolLength,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk);
 
-    /**
-     * Finalizes the processing of a file's metadata and adds it to the NtfsDatabase.
-     *
-     * @param info A reference to the FileInfo object containing the file's metadata.
-     * @param allNames A vector of TempFileLink objects representing all names (links) associated with the file.
-     * @param dataAttrFound A boolean indicating whether a DATA attribute was found for the file.
-     * @param sizeFromData A 64-bit integer specifying the file size derived from the DATA attribute, if available.
-     * @param db Reference to a NtfsDatabase where the finalized file information will be stored.
-     * @param onFileRecordChunk A callback function to handle file record chunk processing.
-     * @param onStringPoolChunk A callback function to handle string pool chunk processing.
-     */
     bool finalizeAndAddFile(
         FileInfo& info,
         const std::vector<TempFileLink>& allNames,
         bool dataAttrFound,
         uint64_t sizeFromData,
         NtfsDatabase& db,
+        std::mutex& emitMutex,
+        uint32_t& globalStringPoolLength,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk);
 
-    /**
-     * Processes base/extension MFT records that were deferred because the file
-     * used an $ATTRIBUTE_LIST.
-     *
-     * Records belonging to the same base MFT index are merged, then emitted via
-     * finalizeAndAddFile().
-     */
     bool processExtensionRecords(
         NtfsDatabase& db,
+        std::mutex& emitMutex,
+        uint32_t& globalStringPoolLength,
         const ScannerHelper::FileRecordChunkCallback& onFileRecordChunk,
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk);
 

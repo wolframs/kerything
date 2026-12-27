@@ -10,6 +10,10 @@
 
 namespace GenericMountedScannerEngine {
 
+    struct ScanOptions {
+        bool deviceIsRotational = false;
+    };
+
     /**
      * Scans a mounted filesystem through generic Linux VFS APIs.
      *
@@ -29,7 +33,8 @@ namespace GenericMountedScannerEngine {
         const ScannerHelper::StringPoolChunkCallback& onStringPoolChunk,
         const ScannerHelper::ErrorCallback& onError,
         const ScannerHelper::CancelCallback& shouldCancel,
-        const ScannerHelper::ProgressCallback& onProgress
+        const ScannerHelper::ProgressCallback& onProgress,
+        const ScanOptions& options = {}
     );
 
 } // namespace GenericMountedScannerEngine

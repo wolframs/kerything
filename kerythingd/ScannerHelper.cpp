@@ -8,9 +8,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <linux/limits.h>
 #include <optional>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 #include <fcntl.h>
@@ -22,7 +24,6 @@
 #include <QtGlobal>
 
 #include "FileRecord.h"
-#include "ScopedTimer.h"
 #include "scanners/BtrfsScannerEngine.h"
 #include "scanners/Ext4ScannerEngine.h"
 #include "scanners/GenericMountedScannerEngine.h"
@@ -51,47 +52,9 @@ namespace {
         return ordered;
     }
 
-    std::optional<QString> diskNameForDevNode(const QString& devNode)
+    std::optional<bool> readRotationalFile(const std::filesystem::path& sysBlockPath)
     {
-        namespace fs = std::filesystem;
-
-        const fs::path blockName = fs::path(devNode.toStdString()).filename();
-        if (blockName.empty()) {
-            return std::nullopt;
-        }
-
-        std::error_code ec;
-        fs::path sysBlockPath = fs::canonical(fs::path("/sys/class/block") / blockName, ec);
-        if (ec) {
-            return std::nullopt;
-        }
-
-        if (fs::exists(sysBlockPath / "partition")) {
-            sysBlockPath = sysBlockPath.parent_path();
-        }
-
-        const std::string diskName = sysBlockPath.filename().string();
-        if (diskName.empty()) {
-            return std::nullopt;
-        }
-
-        return QString::fromStdString(diskName);
-    }
-
-    std::optional<bool> isRotationalBlockDevice(const QString& devNode)
-    {
-        const std::optional<QString> diskName = diskNameForDevNode(devNode);
-        if (!diskName || diskName->isEmpty()) {
-            return std::nullopt;
-        }
-
-        const std::filesystem::path rotationalPath =
-            std::filesystem::path("/sys/class/block") /
-            diskName->toStdString() /
-            "queue" /
-            "rotational";
-
-        std::ifstream in(rotationalPath);
+        std::ifstream in(sysBlockPath / "queue" / "rotational");
         if (!in) {
             return std::nullopt;
         }
@@ -121,6 +84,8 @@ namespace {
             return true;
         }
 
+        bool sawReadOnlyMount = false;
+
         for (const QString& mountPoint : candidates) {
             const QByteArray encodedMountPoint = QFile::encodeName(mountPoint);
             const int fd = ::open(
@@ -136,6 +101,18 @@ namespace {
                           << std::strerror(errno)
                           << "\n";
 #endif
+                continue;
+            }
+
+            struct statvfs vfs {};
+            if (::fstatvfs(fd, &vfs) == 0 && (vfs.f_flag & ST_RDONLY) != 0) {
+                sawReadOnlyMount = true;
+#ifdef KERYTHING_ENABLE_LOGGING
+                std::cerr << "[ScannerHelper] skipping syncfs for read-only mount point: "
+                          << mountPoint.toStdString()
+                          << "\n";
+#endif
+                ::close(fd);
                 continue;
             }
 
@@ -168,6 +145,10 @@ namespace {
             return true;
         }
 
+        if (sawReadOnlyMount) {
+            return true;
+        }
+
         const QString errorText = QStringLiteral("could not open any mount point for syncfs before raw scan");
 
 #ifdef KERYTHING_ENABLE_LOGGING
@@ -182,6 +163,115 @@ namespace {
 
         return false;
     }
+}
+
+std::optional<PhysicalDiskInfo> physicalDiskInfoForDevNode(const QString& devNode)
+{
+    namespace fs = std::filesystem;
+
+    if (devNode.trimmed().isEmpty()) {
+        return std::nullopt;
+    }
+
+    std::error_code ec;
+    fs::path resolvedDev = fs::canonical(QFile::encodeName(devNode).constData(), ec);
+    if (ec) {
+        resolvedDev = fs::path(QFile::encodeName(devNode).constData());
+        ec.clear();
+    }
+
+    const fs::path blockName = resolvedDev.filename();
+    if (blockName.empty()) {
+        return std::nullopt;
+    }
+
+    fs::path sysBlockPath = fs::canonical(fs::path("/sys/class/block") / blockName, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+
+    // Walk partition -> whole disk and single-slave dm/LUKS/LVM stacks to find
+    // the underlying physical disk for rotational detection and HDD scheduling.
+    for (int depth = 0; depth < 8; ++depth) {
+        if (fs::exists(sysBlockPath / "partition", ec)) {
+            const fs::path parent = sysBlockPath.parent_path();
+            if (parent.empty() || parent == sysBlockPath) {
+                break;
+            }
+            sysBlockPath = parent;
+            continue;
+        }
+
+        const fs::path slavesDir = sysBlockPath / "slaves";
+        if (!fs::is_directory(slavesDir, ec)) {
+            break;
+        }
+
+        std::vector<fs::path> slaves;
+        for (const auto& entry : fs::directory_iterator(slavesDir, ec)) {
+            if (ec) {
+                break;
+            }
+            slaves.push_back(entry.path());
+            if (slaves.size() > 1) {
+                break;
+            }
+        }
+
+        if (ec || slaves.size() != 1) {
+            break;
+        }
+
+        const fs::path nextPath = fs::canonical(slaves.front(), ec);
+        if (ec || nextPath.empty() || nextPath == sysBlockPath) {
+            break;
+        }
+        sysBlockPath = nextPath;
+    }
+
+    const std::string diskName = sysBlockPath.filename().string();
+    if (diskName.empty()) {
+        return std::nullopt;
+    }
+
+    std::optional<bool> rotational = readRotationalFile(sysBlockPath);
+    if (!rotational) {
+        // Fallback for multi-slave virtual devices whose own queue/rotational
+        // file may be unavailable: treat as rotational if any slave is rotational.
+        const fs::path slavesDir = sysBlockPath / "slaves";
+        if (fs::is_directory(slavesDir, ec)) {
+            bool anyRotational = false;
+            bool sawSlave = false;
+            for (const auto& entry : fs::directory_iterator(slavesDir, ec)) {
+                if (ec) {
+                    break;
+                }
+                const fs::path slavePath = fs::canonical(entry.path(), ec);
+                if (ec) {
+                    ec.clear();
+                    continue;
+                }
+                const fs::path diskPath = fs::exists(slavePath / "partition", ec)
+                    ? slavePath.parent_path()
+                    : slavePath;
+                if (const auto slaveRot = readRotationalFile(diskPath)) {
+                    sawSlave = true;
+                    if (*slaveRot) {
+                        anyRotational = true;
+                        break;
+                    }
+                }
+            }
+            if (sawSlave) {
+                rotational = anyRotational;
+            }
+        }
+    }
+
+    return PhysicalDiskInfo{
+        .diskKey = QString::fromStdString(diskName),
+        .isRotational = rotational.value_or(false)
+    };
 }
 
 bool isAllowedFsType(const QString& fsType)
@@ -289,10 +379,30 @@ bool scanDevice(const QString& devNode,
     }
 
     const QString& resolvedPath = *validated;
+    const std::optional<PhysicalDiskInfo> diskInfo = physicalDiskInfoForDevNode(resolvedPath);
+    const bool deviceIsRotational = diskInfo ? diskInfo->isRotational : false;
+
+#ifdef KERYTHING_ENABLE_LOGGING
+    if (diskInfo) {
+        std::cerr << "[ScannerHelper] block device disk="
+                  << diskInfo->diskKey.toStdString()
+                  << " rotational="
+                  << (diskInfo->isRotational ? "true" : "false")
+                  << " devNode="
+                  << resolvedPath.toStdString()
+                  << "\n";
+    } else {
+        std::cerr << "[ScannerHelper] block device rotational=unknown devNode="
+                  << resolvedPath.toStdString()
+                  << "\n";
+    }
+#endif
 
     if (normalizedFsType == QStringLiteral("ntfs") ||
         normalizedFsType == QStringLiteral("ntfs3")) {
-        syncMountedFilesystem(primaryMountPoint, mountPoints, onError);
+        if (!syncMountedFilesystem(primaryMountPoint, mountPoints, onError)) {
+            return false;
+        }
 
         return NtfsScannerEngine::scanDevice(
             resolvedPath,
@@ -300,28 +410,17 @@ bool scanDevice(const QString& devNode,
             onStringPoolChunk,
             onError,
             shouldCancel,
-            onProgress
+            onProgress,
+            NtfsScannerEngine::ScanOptions{
+                .deviceIsRotational = deviceIsRotational
+            }
         );
     }
 
     if (normalizedFsType == QStringLiteral("ext4")) {
-        syncMountedFilesystem(primaryMountPoint, mountPoints, onError);
-
-        const std::optional<bool> rotational = isRotationalBlockDevice(resolvedPath);
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        if (rotational) {
-            std::cerr << "[ScannerHelper] block device rotational="
-                      << (*rotational ? "true" : "false")
-                      << " devNode="
-                      << resolvedPath.toStdString()
-                      << "\n";
-        } else {
-            std::cerr << "[ScannerHelper] block device rotational=unknown devNode="
-                      << resolvedPath.toStdString()
-                      << "\n";
+        if (!syncMountedFilesystem(primaryMountPoint, mountPoints, onError)) {
+            return false;
         }
-#endif
 
         return Ext4ScannerEngine::scanDevice(
             resolvedPath,
@@ -331,8 +430,7 @@ bool scanDevice(const QString& devNode,
             shouldCancel,
             onProgress,
             Ext4ScannerEngine::ScanOptions{
-                // if rotational is unknown, assume it is not rotational
-                .deviceIsRotational = rotational.value_or(false)
+                .deviceIsRotational = deviceIsRotational
             }
         );
     }
@@ -382,7 +480,10 @@ bool scanDevice(const QString& devNode,
             onStringPoolChunk,
             onError,
             shouldCancel,
-            onProgress
+            onProgress,
+            BtrfsScannerEngine::ScanOptions{
+                .deviceIsRotational = deviceIsRotational
+            }
         );
     }
 
@@ -403,7 +504,10 @@ bool scanDevice(const QString& devNode,
         onStringPoolChunk,
         onError,
         shouldCancel,
-        onProgress
+        onProgress,
+        GenericMountedScannerEngine::ScanOptions{
+            .deviceIsRotational = deviceIsRotational
+        }
     );
 }
 

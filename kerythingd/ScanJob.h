@@ -5,11 +5,8 @@
 #define KERYTHINGD_SCANJOB_H
 
 #include <atomic>
-#include <memory>
 #include <QString>
-#include <QThread>
-
-class ClientConnection;
+#include <QStringList>
 
 struct ScanJob {
     quint32 requestId = 0;
@@ -19,6 +16,8 @@ struct ScanJob {
     QString label;
     QStringList mountPoints;
     QString primaryMountPoint;
+    QString physicalDiskKey;
+    bool deviceIsRotational = false;
     std::atomic_bool cancelled{false};
 };
 
