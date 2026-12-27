@@ -1426,6 +1426,7 @@ MainWindow::MainWindow(
         QIcon::fromTheme(QStringLiteral("view-refresh")),
         QStringLiteral("Refresh Index")
     );
+    connect(refreshIndexMenu_, &QMenu::aboutToShow, this, &MainWindow::rebuildIndexMenu);
     indexMenu_->addAction(manageIndexesAct);
     indexMenu_->addSeparator();
     indexMenu_->addAction(autoRefreshLiveUpdatesAct_);
@@ -1485,7 +1486,18 @@ MainWindow::MainWindow(
 
         connect(controller_, &AppController::indexesChanged,
                 this, [this]() {
-                    rebuildIndexMenu();
+                    if (refreshStaleIndexesAct_) {
+                        const bool hasStale = controller_ && controller_->hasStaleIndexes();
+                        refreshStaleIndexesAct_->setEnabled(hasStale);
+                        refreshStaleIndexesAct_->setToolTip(
+                            hasStale
+                                ? QStringLiteral("Refresh all stale indexes")
+                                : QStringLiteral("No stale indexes to refresh")
+                        );
+                    }
+                    if (refreshIndexMenu_ && refreshIndexMenu_->isVisible()) {
+                        rebuildIndexMenu();
+                    }
                 });
     }
 
