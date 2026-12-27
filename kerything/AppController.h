@@ -4,6 +4,7 @@
 #ifndef KERYTHING_APPCONTROLLER_H
 #define KERYTHING_APPCONTROLLER_H
 
+#include <atomic>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -13,6 +14,7 @@
 #include <QHash>
 #include <QSet>
 #include <QStringList>
+#include <QThreadPool>
 #include <QTimer>
 #include <QFutureWatcher>
 
@@ -182,6 +184,7 @@ private:
     };
 
     struct PendingIndexBuild {
+        quint64 buildId = 0;
         IndexBuildKind kind = IndexBuildKind::LoadSaved;
         QString deviceId;
         bool deviceIdMatches = true;
@@ -198,6 +201,7 @@ private:
     };
 
     struct IndexBuildResult {
+        quint64 buildId = 0;
         IndexBuildKind kind = IndexBuildKind::LoadSaved;
         QString deviceId;
         bool deviceIdMatches = true;
@@ -220,15 +224,24 @@ private:
 
     std::shared_ptr<SnapshotShutdownState> snapshotShutdownState_ =
         std::make_shared<SnapshotShutdownState>();
+    std::shared_ptr<std::atomic_bool> backgroundShutdownRequested_ =
+        std::make_shared<std::atomic_bool>(false);
+    QThreadPool indexBuildPool_;
+    QThreadPool indexSavePool_;
 
     QSet<QString> savingIndexDeviceIds_;
     QStringList pendingIndexSaveDeviceIds_;
     bool indexSaveInFlight_ = false;
     QSet<QString> loadingIndexDeviceIds_;
     QSet<QString> finalizingScanDeviceIds_;
-    QSet<QString> cancelledScanFinalizationDeviceIds_;
+    QSet<quint64> cancelledScanFinalizationBuildIds_;
+    QHash<QString, std::vector<LiveUpdateOperation>> bufferedLiveOpsDuringFinalization_;
+    QSet<QString> overflowedLiveOpsDuringFinalization_;
     std::deque<PendingIndexBuild> pendingIndexBuilds_;
     bool indexBuildInFlight_ = false;
+    quint64 nextIndexBuildId_ = 1;
+    quint64 activeIndexBuildId_ = 0;
+    IndexBuildKind activeIndexBuildKind_ = IndexBuildKind::LoadSaved;
     QString activeIndexBuildDeviceId_;
     QSet<QString> dirtyIndexDeviceIds_;
     QHash<QFutureWatcher<IndexSaveResult>*, QString> indexSaveDeviceIdsByWatcher_;
@@ -262,6 +275,7 @@ private:
 
     quint64 persistenceDirDev_ = 0;
     quint64 persistenceDirInode_ = 0;
+    quint64 persistenceDirFsNamespace_ = 0;
     QString persistenceDirDeviceId_;
     bool persistenceDirDeviceIdResolved_ = false;
 

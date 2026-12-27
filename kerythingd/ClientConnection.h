@@ -26,10 +26,12 @@ class ClientConnection final : public QObject {
 
 public:
     using KnownDeviceLookupFn = std::function<std::optional<BlockDevice>(const QString&)>;
+    using KnownDevicesListFn = std::function<std::vector<BlockDevice>()>;
 
     explicit ClientConnection(
         QLocalSocket* socket,
         KnownDeviceLookupFn deviceLookup = {},
+        KnownDevicesListFn deviceList = {},
         QObject* parent = nullptr
     );
     ~ClientConnection() override;
@@ -114,6 +116,7 @@ private:
 
     QPointer<QLocalSocket> socket_;
     KnownDeviceLookupFn deviceLookup_;
+    KnownDevicesListFn deviceList_;
     SocketFramer framer_;
 
     std::shared_ptr<ScanBackpressure> backpressure_;

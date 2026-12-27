@@ -240,6 +240,13 @@ PreviewPane::~PreviewPane()
 {
     ++previewGeneration_;
     cancelCurrentJob(true);
+    for (QProcess* childProcess : findChildren<QProcess*>()) {
+        if (childProcess && childProcess->state() != QProcess::NotRunning) {
+            childProcess->disconnect(this);
+            childProcess->kill();
+            childProcess->waitForFinished(500);
+        }
+    }
     cancelImageLoad();
     cancelDimensionsLoad();
     debounceTimer_.stop();
@@ -302,7 +309,9 @@ void PreviewPane::previewUrl(
         currentCacheKey_ == cacheKey &&
         (hasDisplayedPreview_ ||
          debounceTimer_.isActive() ||
+#ifdef KERYTHING_WITH_KF6
          currentJob_ ||
+#endif
          currentProcess_ ||
          imageLoadWatcher_ ||
          dimensionsLoadWatcher_)) {
@@ -395,7 +404,9 @@ void PreviewPane::onDebounceTimeout()
                 }
 
                 if (!preview.isNull()) {
-                    const bool sourceIsImage = isImageUrl(url, currentIndexedMetadata_);
+                    const QFileInfo localFileInfo(url.toLocalFile());
+                    const bool sourceIsImage =
+                        localFileInfo.isFile() && isImageUrl(url, currentIndexedMetadata_);
                     if (!sourceIsImage) {
                         cachePreview(cacheKey, preview, false);
                         setPreviewContent(preview, meta, false);
@@ -464,7 +475,9 @@ void PreviewPane::generateFallbackOrIcon(const QUrl& url, const QString& meta, q
     const QString localPath = url.toLocalFile();
     const QFileInfo fileInfo(localPath);
 
-    if ((currentIndexedMetadata_ && currentIndexedMetadata_->isDirectory) || fileInfo.isDir()) {
+    if ((currentIndexedMetadata_ && currentIndexedMetadata_->isDirectory) ||
+        fileInfo.isDir() ||
+        !fileInfo.isFile()) {
         showThemeIcon(url, meta, generation);
         return;
     }
@@ -976,6 +989,7 @@ void PreviewPane::cancelCurrentJob(bool forceImmediate)
         if (process->state() != QProcess::NotRunning) {
             if (forceImmediate) {
                 process->kill();
+                process->waitForFinished(500);
                 process->deleteLater();
                 return;
             }
@@ -984,6 +998,11 @@ void PreviewPane::cancelCurrentJob(bool forceImmediate)
             // file never stalls the GUI thread with waitForFinished().
             QPointer<QProcess> guarded(process);
             connect(process, &QProcess::finished, process, &QObject::deleteLater);
+            connect(process, &QProcess::errorOccurred, process, [guarded](QProcess::ProcessError error) {
+                if (guarded && error == QProcess::FailedToStart) {
+                    guarded->deleteLater();
+                }
+            });
             process->terminate();
             QTimer::singleShot(100, process, [guarded]() {
                 if (!guarded) {
@@ -991,8 +1010,9 @@ void PreviewPane::cancelCurrentJob(bool forceImmediate)
                 }
                 if (guarded->state() != QProcess::NotRunning) {
                     guarded->kill();
+                } else {
+                    guarded->deleteLater();
                 }
-                guarded->deleteLater();
             });
             return;
         }

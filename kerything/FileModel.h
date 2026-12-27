@@ -210,12 +210,13 @@ private:
 
     struct ParentPathCacheKey {
         uint64_t key = 0;
+        uint64_t pathMutationGeneration = 0;
         uint8_t generation = 0;
         bool operator==(const ParentPathCacheKey&) const = default;
     };
 
     friend std::size_t qHash(const ParentPathCacheKey& k, std::size_t seed = 0) noexcept {
-        return qHashMulti(seed, k.key, k.generation);
+        return qHashMulti(seed, k.key, k.pathMutationGeneration, k.generation);
     }
 
     AppController* controller_ = nullptr;

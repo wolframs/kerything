@@ -3009,16 +3009,21 @@ void MainWindow::handleSortSectionClicked(int section)
         return;
     }
 
-    const int currentSection = header->sortIndicatorSection();
-    const Qt::SortOrder currentOrder = header->sortIndicatorOrder();
-
-    const Qt::SortOrder nextOrder =
-        (section == currentSection)
-            ? (currentOrder == Qt::AscendingOrder ? Qt::DescendingOrder : Qt::AscendingOrder)
-            : initialSortOrderForColumn(section);
-
+    // QHeaderView::mouseReleaseEvent() already moves the sort indicator to the
+    // clicked section and toggles sortIndicatorOrder() on repeat clicks before
+    // emitting sectionClicked(). Use lastSortSection_ to detect a column switch
+    // so repeat clicks aren't toggled a second time back to the old order.
+    const bool switchedColumn = (section != lastSortSection_);
     lastSortSection_ = section;
-    header->setSortIndicator(section, nextOrder);
+
+    Qt::SortOrder nextOrder = header->sortIndicatorOrder();
+    if (switchedColumn) {
+        nextOrder = initialSortOrderForColumn(section);
+        if (header->sortIndicatorSection() != section || header->sortIndicatorOrder() != nextOrder) {
+            header->setSortIndicator(section, nextOrder);
+        }
+    }
+
     syncSortMenuActions();
     startAsyncSort(section, nextOrder);
 }

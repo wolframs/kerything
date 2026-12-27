@@ -5542,7 +5542,9 @@ std::unique_ptr<IndexController::DeviceIndex> IndexController::takeScannedDevice
     detached->deletedRecordBits = std::move(deviceIndex.deletedRecordBits);
     deviceIndex.deletedRecordCount = 0;
 
-    indexIdByRequestId_.erase(existingIndexIdIt);
+    // Remove the now-empty staging shell so cancelled finalizations or /dev/sdX
+    // device-node changes cannot leave behind a stale isReady=false entry.
+    removeDeviceByIndexIdUnlocked(existingIndexId);
     return detached;
 }
 
@@ -5590,11 +5592,14 @@ bool IndexController::installBuiltDeviceIndex(std::unique_ptr<DeviceIndex> built
     {
         std::unique_lock lock(indexMutex_);
 
+        std::vector<quint64> matchingIndexIds;
         for (const auto& [existingIndexId, existingIndex] : indexByIndexId_) {
             if (existingIndex && existingIndex->deviceId == builtIndex->deviceId) {
-                removeDeviceByIndexIdUnlocked(existingIndexId);
-                break;
+                matchingIndexIds.push_back(existingIndexId);
             }
+        }
+        for (const quint64 existingIndexId : matchingIndexIds) {
+            removeDeviceByIndexIdUnlocked(existingIndexId);
         }
 
         const quint64 indexId = nextIndexId_++;
@@ -6806,7 +6811,8 @@ bool IndexController::isInodeDirectChildOfParentInode(
     const QString& deviceId,
     quint64 fsNamespace,
     quint64 inode,
-    quint64 parentInode
+    quint64 parentInode,
+    quint64 parentFsNamespace
 ) const {
     if (deviceId.isEmpty() || inode == 0 || parentInode == 0) {
         return false;
@@ -6835,11 +6841,14 @@ bool IndexController::isInodeDirectChildOfParentInode(
         const std::optional<uint32_t> recordIdx =
             targetIndex->recordIdxForNamespacedFsIndex(fsNamespace, inode);
 
-        if (!recordIdx || *recordIdx >= targetIndex->fileRecords.size()) {
+        if (!recordIdx || *recordIdx >= targetIndex->fileRecords.size() ||
+            *recordIdx >= targetIndex->fileRecordNamespaces.size()) {
             return false;
         }
 
-        return targetIndex->fileRecords[*recordIdx].parentFsIndex == parentInode;
+        const quint64 expectedParentNs = parentFsNamespace != 0 ? parentFsNamespace : fsNamespace;
+        return targetIndex->fileRecords[*recordIdx].parentFsIndex == parentInode &&
+               targetIndex->fileRecordNamespaces[*recordIdx].parentFsNamespace == expectedParentNs;
     }
 
     std::vector<uint32_t> recordIndices;
@@ -8140,6 +8149,9 @@ bool IndexController::updateRecordIdentityFromLiveUpdateOperation(
     }
 
     updateFileRecordMetadataFromLiveUpdateOperation(record, operation);
+    if ((record.flags & FileRecord_IsDir) != 0) {
+        ++deviceIndex.pathMutationGeneration;
+    }
     deviceIndex.addLiveParentRecordRef(record.parentRecordIdx, recordIdx);
     appendTrigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaTrigramRecent);
     appendBigramsForRecord(deviceIndex, recordIdx, deviceIndex.liveDeltaBigramRecent);
@@ -9944,16 +9956,21 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
                 std::vector<RecordHandle> handles;
             };
 
-            auto isRenamedWithCursor = [](PreSortedRun& run, uint32_t recordIdx) noexcept -> bool {
+            auto isRenamedWithCursor = [](PreSortedRun& run, uint32_t recordIdx, bool isAscNext) noexcept -> bool {
                 const auto& renamed = run.device->renamedPreSortedRecords;
                 if (renamed.empty()) {
                     return false;
                 }
-                if (run.direction >= 0 && run.renamedCursorValid) {
-                    while (run.renamedCursor < renamed.size() && renamed[run.renamedCursor] < recordIdx) {
-                        ++run.renamedCursor;
+                if (isAscNext && run.renamedCursorValid) {
+                    std::size_t cursor = run.renamedCursor;
+                    while (cursor < renamed.size() && renamed[cursor] < recordIdx) {
+                        ++cursor;
                     }
-                    return run.renamedCursor < renamed.size() && renamed[run.renamedCursor] == recordIdx;
+                    if (cursor < renamed.size() && renamed[cursor] == recordIdx) {
+                        return true;
+                    }
+                    run.renamedCursor = cursor;
+                    return false;
                 }
                 return std::binary_search(renamed.begin(), renamed.end(), recordIdx);
             };
@@ -9981,7 +9998,7 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
                     if (isPreSortedBaseValid(targetRun->device, h)) {
                         const bool isAscNext = targetRun->direction >= 0 && handleLess(targetRun->lastHandle, h);
                         const bool isDescNext = !isAscNext && targetRun->direction <= 0 && handleLess(h, targetRun->lastHandle);
-                        if ((isAscNext || isDescNext) && !isRenamedWithCursor(*targetRun, h.recordIdx)) {
+                        if ((isAscNext || isDescNext) && !isRenamedWithCursor(*targetRun, h.recordIdx, isAscNext)) {
                             if (isDescNext && targetRun->direction == 0) {
                                 targetRun->renamedCursorValid = false;
                             }

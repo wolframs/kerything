@@ -16,11 +16,13 @@
 ClientConnection::ClientConnection(
     QLocalSocket* socket,
     KnownDeviceLookupFn deviceLookup,
+    KnownDevicesListFn deviceList,
     QObject* parent
 )
     : QObject(parent),
       socket_(socket),
       deviceLookup_(std::move(deviceLookup)),
+      deviceList_(std::move(deviceList)),
       backpressure_(std::make_shared<ScanBackpressure>())
 {
     Q_ASSERT(socket_);
@@ -63,7 +65,11 @@ void ClientConnection::onScanStarted(
     const QStringList& mountPoints,
     const QString& primaryMountPoint)
 {
-    if (shuttingDown_) {
+    const auto it = activeJobs_.find(requestId);
+    if (shuttingDown_ ||
+        it == activeJobs_.end() ||
+        !it.value() ||
+        it.value()->cancelled.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -80,7 +86,11 @@ void ClientConnection::onScanStarted(
 
 void ClientConnection::onScanProgress(quint32 requestId, const Protocol::ScanProgress& progress)
 {
-    if (shuttingDown_) {
+    const auto it = activeJobs_.find(requestId);
+    if (shuttingDown_ ||
+        it == activeJobs_.end() ||
+        !it.value() ||
+        it.value()->cancelled.load(std::memory_order_acquire)) {
         return;
     }
 
@@ -93,8 +103,16 @@ void ClientConnection::onScanCompleted(
     const QString& devNode,
     const QString& fsType)
 {
-    activeJobs_.remove(requestId);
+    const std::shared_ptr<ScanJob> job = activeJobs_.take(requestId);
     if (shuttingDown_) {
+        return;
+    }
+
+    // If CancelRequest arrived while final chunks and scanCompleted were already
+    // queued, onScanChunkFrameReady dropped those chunks; never emit a truncated
+    // ScanCompleted for a cancelled job.
+    if (job && job->cancelled.load(std::memory_order_acquire)) {
+        sendScanCancelled(requestId, deviceId);
         return;
     }
 
@@ -113,8 +131,13 @@ void ClientConnection::onScanCancelled(quint32 requestId, const QString& deviceI
 
 void ClientConnection::onScanError(quint32 requestId, const QString& errorText)
 {
-    activeJobs_.remove(requestId);
+    const std::shared_ptr<ScanJob> job = activeJobs_.take(requestId);
     if (shuttingDown_) {
+        return;
+    }
+
+    if (job && job->cancelled.load(std::memory_order_acquire)) {
+        sendScanCancelled(requestId, job->deviceId);
         return;
     }
 
@@ -268,6 +291,11 @@ void ClientConnection::handleFrame(const Protocol::MessageHeader& header, const 
 
 void ClientConnection::handleScanDevice(quint32 requestId, const QByteArray& payload)
 {
+    if (requestId == 0 || activeJobs_.contains(requestId)) {
+        sendError(requestId, QStringLiteral("invalid or duplicate scan requestId"));
+        return;
+    }
+
     QDataStream in(payload);
     in.setByteOrder(QDataStream::BigEndian);
     in.setVersion(QDataStream::Qt_6_0);
@@ -329,7 +357,9 @@ void ClientConnection::handleCancelRequest(quint32 requestId)
 
 void ClientConnection::handleListKnownDevices(quint32 requestId)
 {
-    const auto devices = BlockDeviceHelper::listKnownDevices();
+    const auto devices = deviceList_
+        ? deviceList_()
+        : BlockDeviceHelper::listKnownDevices();
     sendKnownDevices(requestId, devices);
 }
 

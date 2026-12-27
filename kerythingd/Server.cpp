@@ -364,26 +364,28 @@ bool Server::blockDeviceListsEqual(
     return true;
 }
 
+std::vector<BlockDevice> Server::listKnownDevicesFresh()
+{
+    if (knownDevicesRefreshTimer_.isActive()) {
+        knownDevicesRefreshTimer_.stop();
+    }
+    refreshKnownDevices();
+    return lastKnownDevices_;
+}
+
 std::optional<BlockDevice> Server::findKnownDeviceById(const QString& deviceId)
 {
     if (deviceId.isEmpty()) {
         return std::nullopt;
     }
 
-    // Flush any pending debounced device/mount refresh before serving from cache.
+    // Refresh via udev/libmount (~3 ms) so mount state is always current
+    // before syncfs() or mounted filesystem scans begin.
     if (knownDevicesRefreshTimer_.isActive()) {
         knownDevicesRefreshTimer_.stop();
-        refreshKnownDevices();
     }
-
-    for (const BlockDevice& device : lastKnownDevices_) {
-        if (device.deviceId == deviceId) {
-            return device;
-        }
-    }
-
-    // Cache miss: refresh once in case a device appeared just before udev arrived.
     refreshKnownDevices();
+
     for (const BlockDevice& device : lastKnownDevices_) {
         if (device.deviceId == deviceId) {
             return device;
@@ -401,6 +403,9 @@ void Server::addClientConnection(QLocalSocket* socket)
         socket,
         [this](const QString& deviceId) {
             return findKnownDeviceById(deviceId);
+        },
+        [this]() {
+            return listKnownDevicesFresh();
         },
         this
     );

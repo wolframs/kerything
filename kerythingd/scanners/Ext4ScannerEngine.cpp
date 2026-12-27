@@ -1178,6 +1178,12 @@ namespace Ext4ScannerEngine {
 
             std::lock_guard lock(emitMutex);
 
+            if (static_cast<uint64_t>(globalStringPoolLength) + stringPoolChunk.size() >
+                std::numeric_limits<uint32_t>::max()) {
+                std::cerr << "[Ext4ScannerEngine] string pool exceeded 4 GiB protocol limit\n";
+                return false;
+            }
+
             const uint32_t globalBase = globalStringPoolLength;
             globalStringPoolLength += static_cast<uint32_t>(stringPoolChunk.size());
 
@@ -1343,6 +1349,12 @@ namespace Ext4ScannerEngine {
                                     Ext4ScanCounters* counters) {
         if (name.size() > std::numeric_limits<uint16_t>::max()) {
             return true;
+        }
+
+        if (static_cast<uint64_t>(totalStringPoolLength) + stringPool.size() + name.size() >
+            std::numeric_limits<uint32_t>::max()) {
+            std::cerr << "[Ext4ScannerEngine] string pool exceeded 4 GiB protocol limit\n";
+            return false;
         }
 
         if (records.size() >= kRecordsPerIpcChunk ||

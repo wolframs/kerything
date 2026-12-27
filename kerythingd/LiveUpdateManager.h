@@ -47,7 +47,7 @@ public:
 
 public Q_SLOTS:
     void registerWatcher(quint64 watcherId, const QString& mountPoint);
-    void unregisterWatcher(quint64 watcherId);
+    void unregisterWatcher(quint64 watcherId, const QString& mountPoint = {});
     void resolveBatch(
         quint64 watcherId,
         QString deviceId,
@@ -60,6 +60,7 @@ public Q_SLOTS:
 
 Q_SIGNALS:
     void batchResolved(std::shared_ptr<ResolvedFanotifyBatch> batch);
+    void watcherUnregistered(const QString& mountPoint);
 
 private:
     std::unordered_map<quint64, std::unique_ptr<FanotifyHandleResolver>> resolversByWatcherId_;

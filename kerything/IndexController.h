@@ -555,6 +555,7 @@ public:
         // the Name-sort fast path without re-sorting the entire pre-sorted prefix.
         uint32_t preSortedRecordCount = 0;
         std::vector<uint32_t> renamedPreSortedRecords;
+        uint64_t pathMutationGeneration = 0;
 
         void markRenamedPreSortedRecord(uint32_t recordIdx)
         {
@@ -2225,6 +2226,8 @@ public:
 
             uint32_t lastInOrderEnd = 0;
             std::size_t consecutiveOutOfOrder = 0;
+            bool hasTrimmedFloor = false;
+            std::string_view trimmedFloorName;
 
             for (uint32_t i = 0; i < count; ++i) {
                 if (isDeletedRecord(i)) {
@@ -2247,6 +2250,8 @@ public:
                 if (recentAccepted.empty() || name >= recentAccepted.back().name) {
                     recentAccepted.push_back({i, name});
                     if (recentAccepted.size() > MaxUpwardPop * 2) {
+                        trimmedFloorName = recentAccepted[MaxUpwardPop - 1].name;
+                        hasTrimmedFloor = true;
                         recentAccepted.erase(
                             recentAccepted.begin(),
                             recentAccepted.begin() + static_cast<std::ptrdiff_t>(MaxUpwardPop)
@@ -2264,7 +2269,8 @@ public:
                 }
                 const std::size_t popCount = recentAccepted.size() - keepCount;
 
-                if (popCount <= MaxUpwardPop && (keepCount > 0 || recentAccepted.size() <= MaxUpwardPop)) {
+                const bool aboveTrimmedFloor = !hasTrimmedFloor || name >= trimmedFloorName;
+                if (popCount <= MaxUpwardPop && (keepCount > 0 || aboveTrimmedFloor)) {
                     for (std::size_t p = keepCount; p < recentAccepted.size(); ++p) {
                         renamedPreSortedRecords.push_back(recentAccepted[p].idx);
                     }
@@ -2855,7 +2861,8 @@ public:
         const QString& deviceId,
         quint64 fsNamespace,
         quint64 inode,
-        quint64 parentInode
+        quint64 parentInode,
+        quint64 parentFsNamespace = 0
     ) const;
     LiveUpdateApplyResult applyLiveUpdateOperations(
         const QString& deviceId,

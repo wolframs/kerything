@@ -619,6 +619,8 @@ void FileModel::setSortedSearchResults(
 
 void FileModel::notifyRowsDataChanged(int firstRow, int lastRow)
 {
+    mountedParentPathCache_.clear();
+
     if (searchResults_.empty()) {
         return;
     }
@@ -1006,6 +1008,7 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
                         (static_cast<uint64_t>(handle.indexId) << 40) |
                         (static_cast<uint64_t>(handle.mountPointIdx) << 32) |
                         static_cast<uint64_t>(rec.parentRecordIdx),
+                        deviceIndex->pathMutationGeneration,
                         handle.generation
                     };
 

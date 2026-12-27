@@ -1221,7 +1221,8 @@ namespace NtfsScannerEngine {
 
         if (static_cast<uint64_t>(globalStringPoolLength) + stringPoolChunk.size() >
             std::numeric_limits<uint32_t>::max()) {
-            return true;
+            std::cerr << "[NtfsScannerEngine] string pool exceeded 4 GiB protocol limit\n";
+            return false;
         }
 
         const uint32_t globalBase = globalStringPoolLength;
