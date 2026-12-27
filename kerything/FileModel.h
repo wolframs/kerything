@@ -66,6 +66,13 @@ public:
     void setSearchResults(std::vector<IndexController::RecordHandle> newResults);
 
     /**
+     * @brief Returns a copy of the current search results for off-thread sorting.
+     */
+    [[nodiscard]] std::vector<IndexController::RecordHandle> copySearchResults() const {
+        return searchResults_;
+    }
+
+    /**
      * @brief Sorts the given results using the model's reusable scratch buffers,
      * then replaces the current model contents with one model reset.
      */

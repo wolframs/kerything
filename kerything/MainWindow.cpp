@@ -589,6 +589,10 @@ MainWindow::MainWindow(
     // Delete the QWidget object when the user closes the window.
     setAttribute(Qt::WA_DeleteOnClose);
 
+    // Serialize background search/sort work per window on a single worker thread
+    // so keystrokes and column sorts never block the GUI event loop.
+    searchPool_.setMaxThreadCount(1);
+
     // Central widget that holds the window's main UI.
     auto* centralWidget = new QWidget(this);
     auto* layout = new QVBoxLayout(centralWidget);
@@ -619,8 +623,10 @@ MainWindow::MainWindow(
     model_ = new FileModel(controller_, this);
     tableView_->setModel(model_);
 
-    // Enable Sorting
-    tableView_->setSortingEnabled(true);
+    // Enable Sorting (driven manually via handleSortSectionClicked -> async sort
+    // so clicking Size/Date or Sort menu items never triggers duplicate/triple sorts).
+    tableView_->setSortingEnabled(false);
+    tableView_->horizontalHeader()->setSectionsClickable(true);
     tableView_->horizontalHeader()->setSortIndicatorShown(true);
 
     connect(tableView_->horizontalHeader(), &QHeaderView::sectionClicked,
@@ -1598,6 +1604,11 @@ void MainWindow::scheduleSearch(const QString& text)
         return;
     }
 
+    // Cancel any in-flight background search so stale results cannot land
+    // while waiting for the debounce timer.
+    searchGeneration_->fetch_add(1, std::memory_order_relaxed);
+    pendingAsyncWork_.reset();
+
     // Prevent actions on results belonging to the previous query.
     model_->setSearchResults({});
 
@@ -1609,6 +1620,19 @@ void MainWindow::scheduleSearch(const QString& text)
     searchDebounceTimer_.start(preference.debounceDelayMs);
 }
 
+MainWindow::~MainWindow()
+{
+    shutdownAsyncSearch();
+}
+
+void MainWindow::shutdownAsyncSearch()
+{
+    asyncShutdown_ = true;
+    searchGeneration_->fetch_add(1, std::memory_order_relaxed);
+    pendingAsyncWork_.reset();
+    searchPool_.waitForDone();
+}
+
 void MainWindow::updateSearch(const QString &text) {
     updateWindowTitle(text);
 
@@ -1616,6 +1640,8 @@ void MainWindow::updateSearch(const QString &text) {
     searchDebounceTimer_.stop();
 
     if (hideEmptySearchResults(text)) {
+        searchGeneration_->fetch_add(1, std::memory_order_relaxed);
+        pendingAsyncWork_.reset();
         liveStructuralRefreshDirty_ = false;
         liveMetadataRefreshDirty_ = false;
 
@@ -1663,98 +1689,248 @@ void MainWindow::updateSearch(const QString &text) {
         );
     }
 
-    auto start1 = std::chrono::steady_clock::now();
+    if (asyncShutdown_ || !controller_ || !controller_->indexController() || !tableView_) {
+        return;
+    }
+
+    const uint64_t generation = searchGeneration_->fetch_add(1, std::memory_order_relaxed) + 1;
+    const QString effectiveQuery = effectiveSearchQuery(text);
+    const int sortCol = tableView_->horizontalHeader()->sortIndicatorSection();
+    const Qt::SortOrder sortOrder = tableView_->horizontalHeader()->sortIndicatorOrder();
+
+    AsyncWorkRequest request;
+    request.kind = AsyncWorkKind::Search;
+    request.generation = generation;
+    request.effectiveQuery = effectiveQuery.toStdString();
+    request.options = IndexController::SearchOptions{
+        .matchCase = matchCaseEnabled_,
+        .matchWholeWord = regexEnabled_ ? false : matchWholeWordEnabled_,
+        .useRegex = regexEnabled_,
+        .cancel = {searchGeneration_.get(), generation}
+    };
+    request.sortColumn = sortCol;
+    request.sortOrder = sortOrder;
+    request.isRegex = regexEnabled_;
+    request.matchCase = matchCaseEnabled_;
+
+    pendingAsyncWork_ = std::move(request);
+    launchNextAsyncWork();
+}
+
+void MainWindow::startAsyncSort(int column, Qt::SortOrder order)
+{
+    if (asyncShutdown_ || !controller_ || !controller_->indexController() || !model_) {
+        return;
+    }
+
+    // If a Search is already queued (waiting to start), simply update its target
+    // sort column/order so the search result lands already sorted.
+    if (pendingAsyncWork_ && pendingAsyncWork_->kind == AsyncWorkKind::Search) {
+        pendingAsyncWork_->sortColumn = column;
+        pendingAsyncWork_->sortOrder = order;
+        return;
+    }
+
+    // If a Search is actively running, re-triggering search with the new sort
+    // column ensures we don't sort stale previous-query handles.
+    if (asyncWorkRunning_ && activeAsyncWorkKind_ == AsyncWorkKind::Search) {
+        updateSearch(searchLine_ ? searchLine_->text() : QString());
+        return;
+    }
+
+    std::vector<IndexController::RecordHandle> handles = model_->copySearchResults();
+    if (handles.size() < 2) {
+        return;
+    }
+
+    const uint64_t generation = searchGeneration_->fetch_add(1, std::memory_order_relaxed) + 1;
+
+    AsyncWorkRequest request;
+    request.kind = AsyncWorkKind::Sort;
+    request.generation = generation;
+    request.sortColumn = column;
+    request.sortOrder = order;
+    request.sortInput = std::move(handles);
+
+    pendingAsyncWork_ = std::move(request);
+    launchNextAsyncWork();
+}
+
+void MainWindow::launchNextAsyncWork()
+{
+    if (asyncShutdown_ || asyncWorkRunning_ || !pendingAsyncWork_ ||
+        !controller_ || !controller_->indexController()) {
+        return;
+    }
+
+    AsyncWorkRequest req = std::move(*pendingAsyncWork_);
+    pendingAsyncWork_.reset();
+
+    asyncWorkRunning_ = true;
+    activeAsyncWorkKind_ = req.kind;
+
+    IndexController* indexController = controller_->indexController();
+    std::shared_ptr<std::atomic<uint64_t>> generationCounter = searchGeneration_;
+    MainWindow* self = this;
+
+    searchPool_.start([self, indexController, generationCounter, req = std::move(req)]() mutable {
+        AsyncWorkResult res;
+        res.kind = req.kind;
+        res.generation = req.generation;
+        res.isRegex = req.isRegex;
+        res.matchCase = req.matchCase;
+
+        const IndexController::SearchCancelContext cancelCtx{
+            generationCounter.get(),
+            req.generation
+        };
+
+        if (cancelCtx.isCancelled()) {
+            res.cancelled = true;
+        } else {
+            const auto startAll = std::chrono::steady_clock::now();
+            IndexController::SortScratch scratch;
+
+            if (req.kind == AsyncWorkKind::Search) {
+                req.options.cancel = cancelCtx;
+                std::vector<IndexController::RecordHandle> records;
+
+                if (req.isRegex) {
+                    IndexController::RegexSearchResult regexResult =
+                        indexController->performRegexSearchWithError(
+                            req.effectiveQuery,
+                            req.options
+                        );
+                    if (regexResult.errorText) {
+                        res.regexError = std::move(regexResult.errorText);
+                    } else {
+                        records = std::move(regexResult.records);
+                    }
+                } else {
+                    records = indexController->performTrigramSearch(
+                        req.effectiveQuery,
+                        req.options
+                    );
+                }
+
+                const auto endSearch = std::chrono::steady_clock::now();
+                res.searchSeconds = std::chrono::duration<double>(endSearch - startAll).count();
+
+                if (cancelCtx.isCancelled()) {
+                    res.cancelled = true;
+                } else if (!res.regexError) {
+                    const auto startSort = std::chrono::steady_clock::now();
+                    if (!records.empty()) {
+                        records = indexController->sortSearchResults(
+                            std::move(records),
+                            req.sortColumn,
+                            req.sortOrder,
+                            scratch,
+                            cancelCtx
+                        );
+                    }
+                    const auto endSort = std::chrono::steady_clock::now();
+                    res.sortSeconds = std::chrono::duration<double>(endSort - startSort).count();
+                    res.totalSeconds = std::chrono::duration<double>(endSort - startAll).count();
+
+                    if (cancelCtx.isCancelled()) {
+                        res.cancelled = true;
+                    } else {
+                        res.records = std::move(records);
+                    }
+                } else {
+                    res.totalSeconds = res.searchSeconds;
+                }
+            } else {
+                const auto startSort = std::chrono::steady_clock::now();
+                std::vector<IndexController::RecordHandle> sorted =
+                    indexController->sortSearchResults(
+                        std::move(req.sortInput),
+                        req.sortColumn,
+                        req.sortOrder,
+                        scratch,
+                        cancelCtx
+                    );
+                const auto endSort = std::chrono::steady_clock::now();
+                res.sortSeconds = std::chrono::duration<double>(endSort - startSort).count();
+                res.totalSeconds = res.sortSeconds;
+
+                if (cancelCtx.isCancelled()) {
+                    res.cancelled = true;
+                } else {
+                    res.records = std::move(sorted);
+                }
+            }
+        }
+
+        QMetaObject::invokeMethod(
+            self,
+            [self, res = std::move(res)]() mutable {
+                self->onAsyncWorkFinished(std::move(res));
+            },
+            Qt::QueuedConnection
+        );
+    });
+}
+
+void MainWindow::onAsyncWorkFinished(AsyncWorkResult result)
+{
+    asyncWorkRunning_ = false;
+
+    if (asyncShutdown_) {
+        return;
+    }
+
+    // If a newer search/sort was queued while this job ran, start it immediately
+    // and skip painting the superseded result.
+    if (pendingAsyncWork_) {
+        launchNextAsyncWork();
+        return;
+    }
+
+    if (result.cancelled ||
+        result.generation != searchGeneration_->load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    if (!model_) {
+        return;
+    }
 
     const std::vector<IndexController::RecordHandle> selectedHandles =
         captureSelectedRecordHandles();
     const std::optional<IndexController::RecordHandle> currentHandle =
         captureCurrentRecordHandle();
 
-    const QString effectiveQuery = effectiveSearchQuery(text);
-
-    std::vector<IndexController::RecordHandle> results;
-
-    if (regexEnabled_) {
-        const IndexController::SearchOptions regexOptions{
-            .matchCase = matchCaseEnabled_,
-            .matchWholeWord = false,
-            .useRegex = true
-        };
-
-        IndexController::RegexSearchResult regexResult =
-            controller_->indexController()->performRegexSearchWithError(
-                effectiveQuery.toStdString(),
-                regexOptions
-            );
-
-        if (regexResult.errorText) {
-            auto end1 = std::chrono::steady_clock::now();
-
-            if (model_) {
-                model_->setSearchHighlightTerms(
-                    {},
-                    false,
-                    matchCaseEnabled_,
-                    false,
-                    true
-                );
-            }
-
-            model_->setSortedSearchResults(
-                {},
-                tableView_->horizontalHeader()->sortIndicatorSection(),
-                tableView_->horizontalHeader()->sortIndicatorOrder()
-            );
-
-            restoreSelectedRecordHandles(selectedHandles, currentHandle);
-
-            std::chrono::duration<double> elapsed1 = end1 - start1;
-
-            statusBar()->showMessage(
-                QStringLiteral("Invalid regex: %1 (checked in %2s)")
-                    .arg(*regexResult.errorText)
-                    .arg(elapsed1.count(), 0, 'f', 4)
-            );
-
-            return;
-        }
-
-        results = std::move(regexResult.records);
-    } else {
-        results = controller_->indexController()->performTrigramSearch(
-            effectiveQuery.toStdString(),
-            IndexController::SearchOptions{
-                .matchCase = matchCaseEnabled_,
-                .matchWholeWord = matchWholeWordEnabled_,
-                .useRegex = false
-            }
+    if (result.regexError) {
+        model_->setSearchHighlightTerms(
+            {},
+            false,
+            result.matchCase,
+            false,
+            true
         );
+        model_->setSearchResults({});
+        restoreSelectedRecordHandles(selectedHandles, currentHandle);
+
+        statusBar()->showMessage(
+            QStringLiteral("Invalid regex: %1 (checked in %2s)")
+                .arg(*result.regexError)
+                .arg(result.searchSeconds, 0, 'f', 4)
+        );
+        return;
     }
 
-    auto end1 = std::chrono::steady_clock::now();
-
-    auto start2 = std::chrono::steady_clock::now();
-    const int sortCol = tableView_->horizontalHeader()->sortIndicatorSection();
-    const Qt::SortOrder sortOrder = tableView_->horizontalHeader()->sortIndicatorOrder();
-
-    model_->setSortedSearchResults(
-        std::move(results),
-        sortCol,
-        sortOrder
-    );
+    model_->setSearchResults(std::move(result.records));
     restoreSelectedRecordHandles(selectedHandles, currentHandle);
-    auto end2 = std::chrono::steady_clock::now();
 
-    std::chrono::duration<double> elapsed1 = end1 - start1;
-    std::chrono::duration<double> elapsed2 = end2 - start2;
-    std::chrono::duration<double> elapsed = end2 - start1;
-
-    // Update status bar
-    statusBar()->showMessage(QString("%L1 objects found in %2s (search: %3s, sort: %4s)")
-        .arg(model_->rowCount())
-        .arg(elapsed.count(), 0, 'f', 4)
-        .arg(elapsed1.count(), 0, 'f', 4)
-        .arg(elapsed2.count(), 0, 'f', 4));
+    if (result.kind == AsyncWorkKind::Search) {
+        statusBar()->showMessage(QString("%L1 objects found in %2s (search: %3s, sort: %4s)")
+            .arg(model_->rowCount())
+            .arg(result.totalSeconds, 0, 'f', 4)
+            .arg(result.searchSeconds, 0, 'f', 4)
+            .arg(result.sortSeconds, 0, 'f', 4));
+    }
 }
 
 void MainWindow::focusSearch()
@@ -1941,16 +2117,16 @@ void MainWindow::refreshLiveMetadata()
 
     if (sortColumn == SearchResultColumn::Size ||
         sortColumn == SearchResultColumn::DateModified) {
-        const std::vector<IndexController::RecordHandle> selectedHandles =
-            captureSelectedRecordHandles();
-        const std::optional<IndexController::RecordHandle> currentHandle =
-            captureCurrentRecordHandle();
-
         // Metadata-only updates can affect Size and Modified Date ordering, but
         // they do not affect search membership. Re-sort the existing result set
-        // instead of doing a full refresh/search.
-        model_->sort(sortColumn, sortOrder);
-        restoreSelectedRecordHandles(selectedHandles, currentHandle);
+        // asynchronously instead of doing a full refresh/search (unless a search
+        // is already queued/running, which will already sort fresh results).
+        const bool searchInFlightOrPending =
+            (pendingAsyncWork_ && pendingAsyncWork_->kind == AsyncWorkKind::Search) ||
+            (asyncWorkRunning_ && activeAsyncWorkKind_ == AsyncWorkKind::Search);
+        if (!searchInFlightOrPending) {
+            startAsyncSort(sortColumn, sortOrder);
+        }
         return;
     }
 
@@ -2806,37 +2982,18 @@ void MainWindow::handleSortSectionClicked(int section)
         return;
     }
 
-    const bool switchedColumn = section != lastSortSection_;
+    const int currentSection = header->sortIndicatorSection();
+    const Qt::SortOrder currentOrder = header->sortIndicatorOrder();
+
+    const Qt::SortOrder nextOrder =
+        (section == currentSection)
+            ? (currentOrder == Qt::AscendingOrder ? Qt::DescendingOrder : Qt::AscendingOrder)
+            : initialSortOrderForColumn(section);
+
     lastSortSection_ = section;
-
-    if (!switchedColumn) {
-        syncSortMenuActions();
-        return;
-    }
-
-    const bool shouldPreferDescending =
-        (section == SearchResultColumn::Size && controller_->sortSizeDescendingFirst()) ||
-        (section == SearchResultColumn::DateModified && controller_->sortDateDescendingFirst());
-
-    if (!shouldPreferDescending) {
-        syncSortMenuActions();
-        return;
-    }
-
-    /*
-     * Qt's default sorting makes the first click on a newly selected column
-     * ascending. For Size and Date Modified, descending is usually the desired
-     * initial direction, so correct only that first click after switching columns.
-     *
-     * Subsequent clicks on the same column are left alone so normal toggling works.
-     */
-    if (header->sortIndicatorSection() == section &&
-        header->sortIndicatorOrder() == Qt::AscendingOrder) {
-        header->setSortIndicator(section, Qt::DescendingOrder);
-        model_->sort(section, Qt::DescendingOrder);
-    }
-
+    header->setSortIndicator(section, nextOrder);
     syncSortMenuActions();
+    startAsyncSort(section, nextOrder);
 }
 
 Qt::SortOrder MainWindow::initialSortOrderForColumn(int column) const
@@ -2886,8 +3043,8 @@ void MainWindow::applySortColumnFromMenu(int column)
 
     lastSortSection_ = column;
     header->setSortIndicator(column, nextOrder);
-    model_->sort(column, nextOrder);
     syncSortMenuActions();
+    startAsyncSort(column, nextOrder);
 }
 
 void MainWindow::applySortOrderFromMenu(Qt::SortOrder order)
@@ -2905,8 +3062,8 @@ void MainWindow::applySortOrderFromMenu(Qt::SortOrder order)
 
     lastSortSection_ = column;
     header->setSortIndicator(column, order);
-    model_->sort(column, order);
     syncSortMenuActions();
+    startAsyncSort(column, order);
 }
 
 void MainWindow::syncSortMenuActions()

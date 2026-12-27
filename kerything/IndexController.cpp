@@ -4983,48 +4983,171 @@ std::optional<IndexController::CoreSnapshot> IndexController::coreSnapshotForDev
     return std::nullopt;
 }
 
-bool IndexController::addDeviceFromCoreSnapshot(CoreSnapshot snapshot)
-{
+std::unique_ptr<IndexController::DeviceIndex> IndexController::buildDeviceIndexFromCoreSnapshot(
+    CoreSnapshot snapshot
+) {
     if (snapshot.deviceId.isEmpty() || snapshot.devNode.isEmpty()) {
-        return false;
+        return nullptr;
     }
 
-    std::unique_ptr<DeviceIndex> deviceIndex = std::make_unique<DeviceIndex>();
+    auto deviceIndex = std::make_unique<DeviceIndex>();
+    deviceIndex->deviceId = snapshot.deviceId;
+    deviceIndex->devNode = snapshot.devNode;
+    deviceIndex->fsType = snapshot.fsType;
+    deviceIndex->label = snapshot.label;
+    deviceIndex->mountPoints = snapshot.mountPoints;
+    deviceIndex->primaryMountPoint = snapshot.primaryMountPoint;
+    deviceIndex->mounts = snapshot.mounts;
+    deviceIndex->rebuildMountPointBtrfsRootIds();
+    deviceIndex->mounted = snapshot.mounted;
+    deviceIndex->showOfflineResults = snapshot.showOfflineResults;
+    deviceIndex->lastIndexedTime = snapshot.lastIndexedTime;
+    deviceIndex->lastUpdatedTime = snapshot.lastUpdatedTime;
+    deviceIndex->staleReasons = IndexStaleReason::LoadedFromDiskNeedsRefresh;
+    deviceIndex->fileRecords = std::move(snapshot.fileRecords);
+    deviceIndex->fileRecordNamespaces = std::move(snapshot.fileRecordNamespaces);
+    deviceIndex->stringPool = std::move(snapshot.stringPool);
+    deviceIndex->deletedRecordBits = std::move(snapshot.deletedRecordBits);
+    deviceIndex->recomputeDeletedRecordCount();
+
+    deviceIndex->buildLowercaseStringPool();
+    deviceIndex->detectPreSortedRecordPrefix();
+    deviceIndex->resolveParentPointers();
+    deviceIndex->buildTrigramIndexParallel();
+    deviceIndex->buildBigramIndexParallel();
+    deviceIndex->buildExtensionIndex();
+    deviceIndex->isReady = true;
+
+    return deviceIndex;
+}
+
+std::unique_ptr<IndexController::DeviceIndex> IndexController::takeScannedDeviceForFinalization(
+    quint32 requestId,
+    QString* errorText
+) {
+    std::unique_lock lock(indexMutex_);
+
+    const auto existingIndexIdIt = indexIdByRequestId_.find(requestId);
+    if (existingIndexIdIt == indexIdByRequestId_.end()) {
+        if (errorText) {
+            *errorText = QStringLiteral("No device index for requestId=%1").arg(requestId);
+        }
+        return nullptr;
+    }
+
+    const quint64 existingIndexId = existingIndexIdIt->second;
+    const auto existingDeviceIndexIt = indexByIndexId_.find(existingIndexId);
+    if (existingDeviceIndexIt == indexByIndexId_.end() || !existingDeviceIndexIt->second) {
+        if (errorText) {
+            *errorText = QStringLiteral("No device index for indexId=%1 requestId=%2")
+                .arg(existingIndexId)
+                .arg(requestId);
+        }
+        return nullptr;
+    }
+
+    DeviceIndex& deviceIndex = *existingDeviceIndexIt->second;
+
+    const bool namespaceSidecarRequired =
+        deviceIndex.fsType.trimmed().compare(QStringLiteral("btrfs"), Qt::CaseInsensitive) == 0;
+
+    if (namespaceSidecarRequired && deviceIndex.fileRecordNamespaces.empty()) {
+        if (errorText) {
+            *errorText = QStringLiteral(
+                "FileRecordNamespace sidecar is required for Btrfs scans"
+            );
+        }
+        return nullptr;
+    }
+
+    if (!deviceIndex.fileRecordNamespaces.empty() &&
+        deviceIndex.fileRecordNamespaces.size() != deviceIndex.fileRecords.size()) {
+        if (errorText) {
+            *errorText = QStringLiteral(
+                "FileRecordNamespace sidecar count mismatch: namespaces=%1 records=%2"
+            )
+                .arg(deviceIndex.fileRecordNamespaces.size())
+                .arg(deviceIndex.fileRecords.size());
+        }
+        return nullptr;
+    }
+
+    auto detached = std::make_unique<DeviceIndex>();
+    detached->deviceId = deviceIndex.deviceId;
+    detached->devNode = deviceIndex.devNode;
+    detached->fsType = deviceIndex.fsType;
+    detached->label = deviceIndex.label;
+    detached->mountPoints = deviceIndex.mountPoints;
+    detached->primaryMountPoint = deviceIndex.primaryMountPoint;
+    detached->mounts = deviceIndex.mounts;
+    detached->mounted = deviceIndex.mounted;
+    detached->showOfflineResults = deviceIndex.showOfflineResults;
+    detached->fileRecords = std::move(deviceIndex.fileRecords);
+    detached->fileRecordNamespaces = std::move(deviceIndex.fileRecordNamespaces);
+    detached->stringPool = std::move(deviceIndex.stringPool);
+    detached->deletedRecordBits = std::move(deviceIndex.deletedRecordBits);
+    deviceIndex.deletedRecordCount = 0;
+
+    indexIdByRequestId_.erase(existingIndexIdIt);
+    return detached;
+}
+
+std::unique_ptr<IndexController::DeviceIndex> IndexController::finalizeScannedDeviceIndex(
+    std::unique_ptr<DeviceIndex> deviceIndex
+) {
+    if (!deviceIndex) {
+        return nullptr;
+    }
+
+    deviceIndex->rebuildMountPointBtrfsRootIds();
+    deviceIndex->compactDeletedRecordBits();
+    deviceIndex->recomputeDeletedRecordCount();
+    deviceIndex->buildLowercaseStringPool();
+    deviceIndex->sortByNameAscendingParallel();
+    deviceIndex->resolveParentPointers();
+    deviceIndex->buildTrigramIndexParallel();
+    deviceIndex->buildBigramIndexParallel();
+    deviceIndex->buildExtensionIndex();
+
+    DeviceIndex::compactVectorWithSlack(deviceIndex->fileRecords, 8192, 65536);
+    DeviceIndex::compactVectorWithSlack(deviceIndex->stringPool, 256 * 1024, 2 * 1024 * 1024);
+    if (deviceIndex->fileRecordNamespaces.empty()) {
+        deviceIndex->fileRecordNamespaces.shrink_to_fit();
+    } else {
+        DeviceIndex::compactVectorWithSlack(deviceIndex->fileRecordNamespaces, 8192, 65536);
+    }
+    deviceIndex->namespacedDirectoryFsIndexRecordRefs.shrink_to_fit();
+    deviceIndex->namespacedFsIndexRecordRefs.shrink_to_fit();
+
+    deviceIndex->staleReasons = IndexStaleReason::None;
+    deviceIndex->lastIndexedTime = QDateTime::currentSecsSinceEpoch();
+    deviceIndex->lastUpdatedTime = deviceIndex->lastIndexedTime;
+    deviceIndex->isReady = true;
+
+    return deviceIndex;
+}
+
+bool IndexController::installBuiltDeviceIndex(std::unique_ptr<DeviceIndex> builtIndex)
+{
+    if (!builtIndex || builtIndex->deviceId.isEmpty() || builtIndex->devNode.isEmpty()) {
+        return false;
+    }
 
     {
         std::unique_lock lock(indexMutex_);
 
         for (const auto& [existingIndexId, existingIndex] : indexByIndexId_) {
-            if (existingIndex && existingIndex->deviceId == snapshot.deviceId) {
+            if (existingIndex && existingIndex->deviceId == builtIndex->deviceId) {
                 removeDeviceByIndexIdUnlocked(existingIndexId);
                 break;
             }
         }
 
         const quint64 indexId = nextIndexId_++;
+        builtIndex->indexId = indexId;
 
-        deviceIndex->indexId = indexId;
-        deviceIndex->deviceId = snapshot.deviceId;
-        deviceIndex->devNode = snapshot.devNode;
-        deviceIndex->fsType = snapshot.fsType;
-        deviceIndex->label = snapshot.label;
-        deviceIndex->mountPoints = snapshot.mountPoints;
-        deviceIndex->primaryMountPoint = snapshot.primaryMountPoint;
-        deviceIndex->mounts = snapshot.mounts;
-        deviceIndex->rebuildMountPointBtrfsRootIds();
-        deviceIndex->mounted = snapshot.mounted;
-        deviceIndex->showOfflineResults = snapshot.showOfflineResults;
-        deviceIndex->lastIndexedTime = snapshot.lastIndexedTime;
-        deviceIndex->lastUpdatedTime = snapshot.lastUpdatedTime;
-        deviceIndex->staleReasons = IndexStaleReason::LoadedFromDiskNeedsRefresh;
-        deviceIndex->fileRecords = std::move(snapshot.fileRecords);
-        deviceIndex->fileRecordNamespaces = std::move(snapshot.fileRecordNamespaces);
-        deviceIndex->stringPool = std::move(snapshot.stringPool);
-        deviceIndex->deletedRecordBits = std::move(snapshot.deletedRecordBits);
-        deviceIndex->recomputeDeletedRecordCount();
-
-        DeviceIndex* raw = deviceIndex.get();
-        indexByIndexId_.emplace(indexId, std::move(deviceIndex));
+        DeviceIndex* raw = builtIndex.get();
+        indexByIndexId_.emplace(indexId, std::move(builtIndex));
 
         if (indexId >= indexLookupByIndexId_.size()) {
             indexLookupByIndexId_.resize(static_cast<std::size_t>(indexId) + 1, nullptr);
@@ -5032,17 +5155,40 @@ bool IndexController::addDeviceFromCoreSnapshot(CoreSnapshot snapshot)
 
         indexLookupByIndexId_[static_cast<std::size_t>(indexId)] = raw;
         indexIdByDevNode_[raw->devNode] = indexId;
-
-        raw->buildLowercaseStringPool();
-        raw->detectPreSortedRecordPrefix();
-        raw->resolveParentPointers();
-        raw->buildTrigramIndexParallel();
-        raw->buildBigramIndexParallel();
-        raw->buildExtensionIndex();
-        raw->isReady = true;
     }
 
+#if defined(__GLIBC__)
+    ::malloc_trim(0);
+#endif
+
     return true;
+}
+
+bool IndexController::hasReadyDeviceByDeviceId(const QString& deviceId) const
+{
+    if (deviceId.isEmpty()) {
+        return false;
+    }
+
+    std::shared_lock lock(indexMutex_);
+    for (const auto& [indexId, deviceIndex] : indexByIndexId_) {
+        Q_UNUSED(indexId);
+        if (deviceIndex && deviceIndex->deviceId == deviceId && deviceIndex->isReady) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IndexController::addDeviceFromCoreSnapshot(CoreSnapshot snapshot)
+{
+    std::unique_ptr<DeviceIndex> builtIndex =
+        buildDeviceIndexFromCoreSnapshot(std::move(snapshot));
+    if (!builtIndex) {
+        return false;
+    }
+
+    return installBuiltDeviceIndex(std::move(builtIndex));
 }
 
 QString IndexController::memoryStatsText() const
@@ -8225,9 +8371,9 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
         );
     };
 
-    auto appendAllVisibleResultsNoFilter = [&results](const DeviceIndex& index) {
+    auto appendAllVisibleResultsNoFilter = [&results, &options](const DeviceIndex& index) -> bool {
         if (index.indexId > RecordHandle::MaxIndexId) {
-            return;
+            return true;
         }
 
         const auto indexId = static_cast<uint16_t>(index.indexId);
@@ -8236,6 +8382,9 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
 
         if (index.mountPoints.isEmpty()) {
             for (uint32_t recordIdx = 0; recordIdx < recordCount; ++recordIdx) {
+                if ((recordIdx & 4095u) == 0u && options.cancel.isCancelled()) {
+                    return false;
+                }
                 if (index.isDeletedRecord(recordIdx)) {
                     continue;
                 }
@@ -8248,7 +8397,7 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
                 });
             }
 
-            return;
+            return true;
         }
 
         if (!index.usesNamespaceAwareMountExpansion()) {
@@ -8258,6 +8407,9 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
             );
 
             for (uint32_t recordIdx = 0; recordIdx < recordCount; ++recordIdx) {
+                if ((recordIdx & 4095u) == 0u && options.cancel.isCancelled()) {
+                    return false;
+                }
                 if (index.isDeletedRecord(recordIdx)) {
                     continue;
                 }
@@ -8272,10 +8424,13 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
                 }
             }
 
-            return;
+            return true;
         }
 
         for (uint32_t recordIdx = 0; recordIdx < recordCount; ++recordIdx) {
+            if ((recordIdx & 4095u) == 0u && options.cancel.isCancelled()) {
+                return false;
+            }
             if (index.isDeletedRecord(recordIdx)) {
                 continue;
             }
@@ -8292,9 +8447,10 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
                 }
             );
         }
+        return true;
     };
 
-    if (indexByIndexId_.empty()) {
+    if (indexByIndexId_.empty() || options.cancel.isCancelled()) {
         return results;
     }
 
@@ -8431,6 +8587,10 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
         for (const auto& [indexId, indexPtr] : indexByIndexId_) {
             Q_UNUSED(indexId);
 
+            if (options.cancel.isCancelled()) {
+                return {};
+            }
+
             if (!indexPtr || !indexPtr->isReady || !indexPtr->isSearchable()) {
                 continue;
             }
@@ -8444,7 +8604,9 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
             if (!hasExtensionFilter && !foldersOnly && !filesOnly &&
                 parsedQuery.sizeFilters.empty() &&
                 parsedQuery.modifiedTimeFilters.empty()) {
-                appendAllVisibleResultsNoFilter(*indexPtr);
+                if (!appendAllVisibleResultsNoFilter(*indexPtr)) {
+                    return {};
+                }
                 continue;
             }
 
@@ -8486,6 +8648,10 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
     }
 
     for (const auto& [indexId, indexPtr] : indexByIndexId_) {
+        if (options.cancel.isCancelled()) {
+            return {};
+        }
+
         if (!indexPtr || !indexPtr->isReady || !indexPtr->isSearchable()) {
             continue;
         }
@@ -8529,6 +8695,10 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
         static constexpr std::size_t CandidateIntersectionEarlyStopThreshold = 2048;
 
         for (const CandidateSource& source : candidateSources) {
+            if (options.cancel.isCancelled()) {
+                return {};
+            }
+
             if (!firstSource &&
                 candidates.size() <= CandidateIntersectionEarlyStopThreshold &&
                 source.estimatedCount > candidates.size() * 16) {
@@ -8687,7 +8857,11 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
                     diagnostics->extensionSourceDedupCandidateCount += extensionCandidates.size();
                 }
 
+                std::size_t checked = 0;
                 for (const uint32_t recordIdx : extensionCandidates) {
+                    if ((checked++ & 4095u) == 0u && options.cancel.isCancelled()) {
+                        return {};
+                    }
                     resultCallback(recordIdx);
                 }
             } else {
@@ -8697,6 +8871,9 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
 
                 // Last-resort linear scan when no indexed candidate source applies.
                 for (uint32_t i = 0; i < static_cast<uint32_t>(indexPtr->fileRecords.size()); ++i) {
+                    if ((i & 4095u) == 0u && options.cancel.isCancelled()) {
+                        return {};
+                    }
                     resultCallback(i);
                 }
             }
@@ -8706,7 +8883,11 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
              * The candidate set may come from bigrams, trigrams, extension buckets,
              * or a combination of those sources.
              */
+            std::size_t checked = 0;
             for (uint32_t idx : candidates) {
+                if ((checked++ & 4095u) == 0u && options.cancel.isCancelled()) {
+                    return {};
+                }
                 resultCallback(idx);
             }
         }
@@ -8998,6 +9179,11 @@ IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
             );
 
         for (const RankedRegexSource& rankedSource : rankedSources) {
+            if (options.cancel.isCancelled()) {
+                searchResult.records.clear();
+                return searchResult;
+            }
+
             indexedSourcesUsed = true;
 
             if (!intersectCandidateSetWithRegexSource(
@@ -9133,7 +9319,12 @@ IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
                 diagnostics->candidateCountBeforeRefine += candidates.size();
             }
 
+            std::size_t checked = 0;
             for (const uint32_t recordIdx : candidates) {
+                if ((checked++ & 1023u) == 0u && options.cancel.isCancelled()) {
+                    searchResult.records.clear();
+                    return searchResult;
+                }
                 resultCallback(recordIdx);
             }
             continue;
@@ -9147,7 +9338,12 @@ IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
             );
 
         if (!fallbackCandidates.empty()) {
+            std::size_t checked = 0;
             for (const uint32_t recordIdx : fallbackCandidates) {
+                if ((checked++ & 1023u) == 0u && options.cancel.isCancelled()) {
+                    searchResult.records.clear();
+                    return searchResult;
+                }
                 resultCallback(recordIdx);
             }
             continue;
@@ -9160,6 +9356,10 @@ IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
         for (uint32_t recordIdx = 0;
              recordIdx < static_cast<uint32_t>(index.fileRecords.size());
              ++recordIdx) {
+            if ((recordIdx & 1023u) == 0u && options.cancel.isCancelled()) {
+                searchResult.records.clear();
+                return searchResult;
+            }
             resultCallback(recordIdx);
         }
     }
@@ -9216,8 +9416,18 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
     Qt::SortOrder sortOrder,
     SortScratch& scratch
 ) const {
-    if (results.size() < 2) {
-        return results;
+    return sortSearchResults(std::move(results), column, sortOrder, scratch, SearchCancelContext{});
+}
+
+std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
+    std::vector<RecordHandle> results,
+    int column,
+    Qt::SortOrder sortOrder,
+    SortScratch& scratch,
+    SearchCancelContext cancel
+) const {
+    if (results.size() < 2 || cancel.isCancelled()) {
+        return cancel.isCancelled() ? std::vector<RecordHandle>{} : results;
     }
 
 #ifdef KERYTHING_ENABLE_LOGGING
@@ -9480,7 +9690,11 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
             const std::size_t maxUnsortedTail = results.size() / 4;
             bool fastPathViable = true;
 
+            std::size_t scanned = 0;
             for (const RecordHandle& h : results) {
+                if ((scanned++ & 4095u) == 0u && cancel.isCancelled()) {
+                    return {};
+                }
                 PreSortedRun* targetRun = nullptr;
                 for (PreSortedRun& r : runs) {
                     if (r.indexId == h.indexId) {
@@ -9719,6 +9933,9 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
                             chunkIds.begin(),
                             chunkIds.end(),
                             [&](std::size_t c) {
+                                if (cancel.isCancelled()) {
+                                    return;
+                                }
                                 mergeRange(
                                     bigSplits[c],
                                     bigSplits[c + 1],
@@ -9728,6 +9945,9 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
                                 );
                             }
                         );
+                        if (cancel.isCancelled()) {
+                            return {};
+                        }
                     } else {
                         mergeRange(0, big.size(), 0, small.size(), merged.data());
                     }
@@ -9799,6 +10019,9 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
         // sort compact 4-byte indices to minimize swap bandwidth during parallel sort.
         std::vector<NameKey> keys(results.size());
         for (std::size_t i = 0; i < results.size(); ++i) {
+            if ((i & 4095u) == 0u && cancel.isCancelled()) {
+                return {};
+            }
             keys[i] = resolveNameKey(results[i]);
         }
 
@@ -9866,6 +10089,9 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
             uniquePaths.reserve(std::min<std::size_t>(results.size() / 4 + 64, 262'144));
 
             for (std::size_t i = 0; i < results.size(); ++i) {
+                if ((i & 4095u) == 0u && cancel.isCancelled()) {
+                    return {};
+                }
                 const RecordHandle& handle = results[i];
                 entries[i].handle = handle;
 
@@ -9994,6 +10220,9 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
             const bool sortBySize = (column == SearchResultColumn::Size);
 
             for (std::size_t i = 0; i < results.size(); ++i) {
+                if ((i & 4095u) == 0u && cancel.isCancelled()) {
+                    return {};
+                }
                 const RecordHandle& handle = results[i];
                 entries[i].handle = handle;
 

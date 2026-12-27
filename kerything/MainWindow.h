@@ -8,10 +8,13 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QTableView>
+#include <QThreadPool>
 #include <QString>
 #include <QSize>
 #include <QtGlobal>
 #include <QTimer>
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <vector>
 #include <string>
@@ -57,6 +60,9 @@ public:
         std::optional<NewWindowState> initialState = std::nullopt,
         QWidget* parent = nullptr
     );
+    ~MainWindow() override;
+
+    void shutdownAsyncSearch();
 
     /**
      * @brief Updates the current database and UI.
@@ -240,6 +246,40 @@ private:
     static QString refreshIndexMenuText(const IndexSummary& summary);
     void updateSelectionSummary();
 
+    enum class AsyncWorkKind {
+        Search,
+        Sort,
+    };
+
+    struct AsyncWorkRequest {
+        AsyncWorkKind kind = AsyncWorkKind::Search;
+        uint64_t generation = 0;
+        std::string effectiveQuery;
+        IndexController::SearchOptions options{};
+        int sortColumn = 0;
+        Qt::SortOrder sortOrder = Qt::AscendingOrder;
+        bool isRegex = false;
+        bool matchCase = false;
+        std::vector<IndexController::RecordHandle> sortInput;
+    };
+
+    struct AsyncWorkResult {
+        AsyncWorkKind kind = AsyncWorkKind::Search;
+        uint64_t generation = 0;
+        bool cancelled = false;
+        std::vector<IndexController::RecordHandle> records;
+        std::optional<QString> regexError;
+        bool isRegex = false;
+        bool matchCase = false;
+        double searchSeconds = 0.0;
+        double sortSeconds = 0.0;
+        double totalSeconds = 0.0;
+    };
+
+    void startAsyncSort(int column, Qt::SortOrder order);
+    void launchNextAsyncWork();
+    void onAsyncWorkFinished(AsyncWorkResult result);
+
     AppController* controller_ = nullptr;
     QLineEdit *searchLine_ = nullptr;
     QComboBox* filterDropdown_ = nullptr;
@@ -289,6 +329,14 @@ private:
     int lastSortSection_ = 0;
 
     int hoveredRow_ = -1;
+
+    QThreadPool searchPool_;
+    std::shared_ptr<std::atomic<uint64_t>> searchGeneration_ =
+        std::make_shared<std::atomic<uint64_t>>(0);
+    std::optional<AsyncWorkRequest> pendingAsyncWork_;
+    bool asyncWorkRunning_ = false;
+    AsyncWorkKind activeAsyncWorkKind_ = AsyncWorkKind::Search;
+    bool asyncShutdown_ = false;
 };
 
 #endif // KERYTHING_MAINWINDOW_H

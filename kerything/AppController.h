@@ -4,11 +4,15 @@
 #ifndef KERYTHING_APPCONTROLLER_H
 #define KERYTHING_APPCONTROLLER_H
 
+#include <deque>
+#include <memory>
+#include <mutex>
 #include <QObject>
 #include <QPointer>
 #include <QList>
 #include <QHash>
 #include <QSet>
+#include <QStringList>
 #include <QTimer>
 #include <QFutureWatcher>
 
@@ -36,6 +40,7 @@ class AppController final : public QObject {
 
 public:
     explicit AppController(QApplication& app, QObject* parent = nullptr);
+    ~AppController() override;
 
     bool start();
     void openNewWindow(MainWindow* sourceWindow = nullptr);
@@ -154,28 +159,56 @@ private:
     bool requestScanForDeviceId(const QString& deviceId);
     void syncLiveUpdateDevices();
     void loadSavedIndexes();
-    void startAsyncIndexLoad(const QString& deviceId);
-    void onAsyncIndexLoadFinished();
+    void enqueueAsyncIndexLoad(const QString& deviceId);
+    void enqueueAsyncScanFinalization(
+        const QString& deviceId,
+        bool deviceIdMatches,
+        std::unique_ptr<IndexController::DeviceIndex> scannedDevice
+    );
+    void startNextPendingIndexBuild();
+    void onAsyncIndexBuildFinished();
     void maybeSaveIndexForDevice(const QString& deviceId);
-    void startAsyncIndexSave(const QString& deviceId, IndexController::CoreSnapshot snapshot);
+    void enqueueAsyncIndexSave(const QString& deviceId);
+    void startNextPendingIndexSave();
     void onAsyncIndexSaveFinished();
+    [[nodiscard]] bool hasPendingIndexSaves() const noexcept;
     void markIndexDirtyForDevice(const QString& deviceId);
     void scheduleDirtyIndexSave();
     void saveDirtyIndexesNow();
 
+    enum class IndexBuildKind {
+        LoadSaved,
+        FinalizeScan,
+    };
+
+    struct PendingIndexBuild {
+        IndexBuildKind kind = IndexBuildKind::LoadSaved;
+        QString deviceId;
+        bool deviceIdMatches = true;
+        std::unique_ptr<IndexController::DeviceIndex> scannedDevice;
+    };
+
     struct IndexSaveResult {
         QString deviceId;
         bool success = false;
+        bool skipped = false;
         QString errorText;
         qsizetype recordCount = 0;
         qsizetype stringPoolBytes = 0;
     };
 
-    struct IndexLoadResult {
+    struct IndexBuildResult {
+        IndexBuildKind kind = IndexBuildKind::LoadSaved;
         QString deviceId;
+        bool deviceIdMatches = true;
         bool success = false;
         QString errorText;
-        std::optional<IndexController::CoreSnapshot> snapshot;
+        std::shared_ptr<std::unique_ptr<IndexController::DeviceIndex>> builtIndex;
+    };
+
+    struct SnapshotShutdownState {
+        std::mutex mutex;
+        bool shuttingDown = false;
     };
 
     QApplication& app_;
@@ -185,11 +218,21 @@ private:
     IndexPersistenceManager* indexPersistenceManager_ = nullptr;
     Preferences preferences_;
 
+    std::shared_ptr<SnapshotShutdownState> snapshotShutdownState_ =
+        std::make_shared<SnapshotShutdownState>();
+
     QSet<QString> savingIndexDeviceIds_;
+    QStringList pendingIndexSaveDeviceIds_;
+    bool indexSaveInFlight_ = false;
     QSet<QString> loadingIndexDeviceIds_;
+    QSet<QString> finalizingScanDeviceIds_;
+    QSet<QString> cancelledScanFinalizationDeviceIds_;
+    std::deque<PendingIndexBuild> pendingIndexBuilds_;
+    bool indexBuildInFlight_ = false;
+    QString activeIndexBuildDeviceId_;
     QSet<QString> dirtyIndexDeviceIds_;
     QHash<QFutureWatcher<IndexSaveResult>*, QString> indexSaveDeviceIdsByWatcher_;
-    QHash<QFutureWatcher<IndexLoadResult>*, QString> indexLoadDeviceIdsByWatcher_;
+    QHash<QFutureWatcher<IndexBuildResult>*, QString> indexBuildDeviceIdsByWatcher_;
 
     QPointer<QDialog> savingBeforeQuitDialog_;
     QLabel* savingBeforeQuitLabel_ = nullptr;

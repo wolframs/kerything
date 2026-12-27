@@ -5,6 +5,9 @@
 
 #include <algorithm>
 #include <iostream>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <sys/stat.h>
 #include <QApplication>
 #include <QAction>
@@ -134,6 +137,20 @@ AppController::AppController(QApplication& app, QObject* parent)
     // Generic command hook for future extension of additional application features.
     connect(instanceServer_, &SingleInstanceServer::requestCommand,
             this, &AppController::onPrimaryRequestedCommand);
+}
+
+AppController::~AppController() {
+    cleanupWindows();
+    for (auto& window : windows_) {
+        if (window) {
+            window->shutdownAsyncSearch();
+        }
+    }
+
+    if (snapshotShutdownState_) {
+        std::lock_guard lock(snapshotShutdownState_->mutex);
+        snapshotShutdownState_->shuttingDown = true;
+    }
 }
 
 /**
@@ -447,11 +464,16 @@ bool AppController::start() {
                           << " devNode=" << devNode.toStdString()
                           << " fsType=" << fsType.toStdString()
                           << "\n";
+#else
+                Q_UNUSED(devNode);
+                Q_UNUSED(fsType);
 #endif
 
-                // Validate scan sidecars
                 QString sidecarError;
-                if (!indexController_->validateScanSidecarsByRequestId(requestId, &sidecarError)) {
+                std::unique_ptr<IndexController::DeviceIndex> scannedDevice =
+                    indexController_->takeScannedDeviceForFinalization(requestId, &sidecarError);
+
+                if (!scannedDevice) {
                     std::cerr << "GUI: scan sidecar validation failed requestId="
                               << requestId
                               << " deviceId=" << deviceId.toStdString()
@@ -464,60 +486,9 @@ bool AppController::start() {
                     return;
                 }
 
-                // Build lowercase string pool
-                indexController_->buildLowercaseStringPoolByRequestId(requestId);
-
-                // Sort by name ascending
-                indexController_->sortByNameAscendingParallelByRequestId(requestId);
-
-                // Resolve parent pointers
-                indexController_->resolveParentPointersByRequestId(requestId);
-
-                // Build trigram index
-                indexController_->buildTrigramIndexParallelByRequestId(requestId);
-
-                // Build bigram index
-                indexController_->buildBigramIndexParallelByRequestId(requestId);
-
-                // Build extension index
-                indexController_->buildExtensionIndexByRequestId(requestId);
-
-                // Mark ready
-                indexController_->setReadyState(requestId, true);
-
-                // Mark device indexed in preferences so we persist the lastIndexedAt
-                if (deviceIdMatches) {
-                    preferences_.markDeviceIndexed(deviceId);
-                    addLiveUpdateIndexedDevice(deviceId);
-
-                    if (!liveUpdatesEnabledForDevice(deviceId)) {
-                        markIndexLiveUpdatesNotContinuous(
-                            deviceId,
-                            IndexStaleReason::LiveUpdatesDisabled
-                        );
-                    }
-                }
-
-                // Update indexed device runtime state again after scan completion,
-                // to help keep state consistent if preferences changed during the scan
-                if (const std::optional<BlockDevice> blockDevice = knownDeviceById(deviceId)) {
-                    updateIndexedDeviceRuntimeState(*blockDevice);
-                }
-
                 takeTrackedScanDeviceId(requestId, deviceId);
-
-                // Clean up the requestId as the scan has completed successfully
-                indexController_->removeRequestId(requestId);
-
-                if (deviceIdMatches) {
-                    markIndexDirtyForDevice(deviceId);
-                    saveDirtyIndexesNow();
-                }
-
-                updateOpenPreferencesDialog();
-                Q_EMIT indexesChanged();
-
-                requestRefreshAllWindows();
+                enqueueAsyncScanFinalization(deviceId, deviceIdMatches, std::move(scannedDevice));
+                requestWindowStatusMessage(QStringLiteral("Finalizing index…"), 0);
             });
 
     connect(daemonClient_, &DaemonClient::scanCancelled,
@@ -1189,7 +1160,7 @@ void AppController::quitApplication()
 
     saveDirtyIndexesNow();
 
-    if (savingIndexDeviceIds_.isEmpty()) {
+    if (!hasPendingIndexSaves()) {
         finishQuitApplication();
         return;
     }
@@ -2200,15 +2171,16 @@ void AppController::loadSavedIndexes()
             continue;
         }
 
-        startAsyncIndexLoad(preference.deviceId);
+        enqueueAsyncIndexLoad(preference.deviceId);
     }
 }
 
-void AppController::startAsyncIndexLoad(const QString& deviceId)
+void AppController::enqueueAsyncIndexLoad(const QString& deviceId)
 {
     if (!indexPersistenceManager_ ||
         deviceId.isEmpty() ||
-        loadingIndexDeviceIds_.contains(deviceId)) {
+        loadingIndexDeviceIds_.contains(deviceId) ||
+        finalizingScanDeviceIds_.contains(deviceId)) {
         return;
     }
 
@@ -2218,81 +2190,274 @@ void AppController::startAsyncIndexLoad(const QString& deviceId)
 
     loadingIndexDeviceIds_.insert(deviceId);
 
-    auto* watcher = new QFutureWatcher<IndexLoadResult>(this);
-    indexLoadDeviceIdsByWatcher_.insert(watcher, deviceId);
+    PendingIndexBuild job;
+    job.kind = IndexBuildKind::LoadSaved;
+    job.deviceId = deviceId;
+    pendingIndexBuilds_.push_back(std::move(job));
+
+    startNextPendingIndexBuild();
+}
+
+void AppController::enqueueAsyncScanFinalization(
+    const QString& deviceId,
+    bool deviceIdMatches,
+    std::unique_ptr<IndexController::DeviceIndex> scannedDevice
+) {
+    if (deviceId.isEmpty() || !scannedDevice) {
+        return;
+    }
+
+    // Drop any queued saved-index load for this device — fresh scan supersedes it.
+    for (auto it = pendingIndexBuilds_.begin(); it != pendingIndexBuilds_.end(); ) {
+        if (it->deviceId == deviceId) {
+            if (it->kind == IndexBuildKind::LoadSaved) {
+                loadingIndexDeviceIds_.remove(deviceId);
+            }
+            it = pendingIndexBuilds_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    cancelledScanFinalizationDeviceIds_.remove(deviceId);
+    finalizingScanDeviceIds_.insert(deviceId);
+
+    PendingIndexBuild job;
+    job.kind = IndexBuildKind::FinalizeScan;
+    job.deviceId = deviceId;
+    job.deviceIdMatches = deviceIdMatches;
+    job.scannedDevice = std::move(scannedDevice);
+    pendingIndexBuilds_.push_front(std::move(job));
+
+    startNextPendingIndexBuild();
+}
+
+void AppController::startNextPendingIndexBuild()
+{
+    if (indexBuildInFlight_ || pendingIndexBuilds_.empty() || !indexPersistenceManager_) {
+        return;
+    }
+
+    PendingIndexBuild job = std::move(pendingIndexBuilds_.front());
+    pendingIndexBuilds_.pop_front();
+
+    indexBuildInFlight_ = true;
+    activeIndexBuildDeviceId_ = job.deviceId;
+
+    auto* watcher = new QFutureWatcher<IndexBuildResult>(this);
+    indexBuildDeviceIdsByWatcher_.insert(watcher, job.deviceId);
 
     connect(
         watcher,
-        &QFutureWatcher<IndexLoadResult>::finished,
+        &QFutureWatcher<IndexBuildResult>::finished,
         this,
-        &AppController::onAsyncIndexLoadFinished
+        &AppController::onAsyncIndexBuildFinished
     );
 
-    IndexPersistenceManager* persistenceManager = indexPersistenceManager_;
+    if (job.kind == IndexBuildKind::LoadSaved) {
+        // Capture indexDirectory by value so the worker never dereferences
+        // IndexPersistenceManager* during shutdown.
+        const QString indexDir = indexPersistenceManager_->indexDirectory();
+        const QString deviceId = job.deviceId;
 
-    watcher->setFuture(QtConcurrent::run([persistenceManager, deviceId]() {
-        IndexLoadResult result;
-        result.deviceId = deviceId;
+        watcher->setFuture(QtConcurrent::run([indexDir, deviceId]() {
+            IndexBuildResult result;
+            result.kind = IndexBuildKind::LoadSaved;
+            result.deviceId = deviceId;
 
-        QString errorText;
-        result.snapshot = persistenceManager->loadCoreSnapshot(deviceId, &errorText);
-        result.success = result.snapshot.has_value();
-        result.errorText = errorText;
+            QString errorText;
+            std::optional<IndexController::CoreSnapshot> snapshot =
+                IndexPersistenceManager::loadCoreSnapshotFromDirectory(indexDir, deviceId, &errorText);
 
-        return result;
-    }));
+            if (!snapshot) {
+                result.success = false;
+                result.errorText = errorText;
+                return result;
+            }
+
+            std::unique_ptr<IndexController::DeviceIndex> built =
+                IndexController::buildDeviceIndexFromCoreSnapshot(std::move(*snapshot));
+
+            if (!built) {
+                result.success = false;
+                result.errorText = QStringLiteral("Failed to build index from saved snapshot.");
+                return result;
+            }
+
+            result.builtIndex =
+                std::make_shared<std::unique_ptr<IndexController::DeviceIndex>>(std::move(built));
+            result.success = true;
+            return result;
+        }));
+    } else {
+        auto scannedHolder =
+            std::make_shared<std::unique_ptr<IndexController::DeviceIndex>>(std::move(job.scannedDevice));
+        const QString deviceId = job.deviceId;
+        const bool deviceIdMatches = job.deviceIdMatches;
+
+        watcher->setFuture(QtConcurrent::run([scannedHolder, deviceId, deviceIdMatches]() {
+            IndexBuildResult result;
+            result.kind = IndexBuildKind::FinalizeScan;
+            result.deviceId = deviceId;
+            result.deviceIdMatches = deviceIdMatches;
+
+            std::unique_ptr<IndexController::DeviceIndex> built =
+                IndexController::finalizeScannedDeviceIndex(std::move(*scannedHolder));
+
+            if (!built) {
+                result.success = false;
+                result.errorText = QStringLiteral("Failed to finalize scanned index.");
+                return result;
+            }
+
+            result.builtIndex =
+                std::make_shared<std::unique_ptr<IndexController::DeviceIndex>>(std::move(built));
+            result.success = true;
+            return result;
+        }));
+    }
 }
 
-void AppController::onAsyncIndexLoadFinished()
+void AppController::onAsyncIndexBuildFinished()
 {
     QObject* senderObject = sender();
     if (!qobject_cast<QFutureWatcherBase*>(senderObject)) {
         return;
     }
 
-    auto* watcher = static_cast<QFutureWatcher<IndexLoadResult>*>(senderObject);
+    auto* watcher = static_cast<QFutureWatcher<IndexBuildResult>*>(senderObject);
 
-    const QString trackedDeviceId = indexLoadDeviceIdsByWatcher_.take(watcher);
-    loadingIndexDeviceIds_.remove(trackedDeviceId);
+    const QString trackedDeviceId = indexBuildDeviceIdsByWatcher_.take(watcher);
+    indexBuildInFlight_ = false;
+    activeIndexBuildDeviceId_.clear();
 
-    IndexLoadResult result = watcher->result();
+    IndexBuildResult result = watcher->result();
     watcher->deleteLater();
 
-    if (!result.success || !result.snapshot) {
+    if (result.kind == IndexBuildKind::LoadSaved) {
+        loadingIndexDeviceIds_.remove(trackedDeviceId);
+
+        if (!result.success || !result.builtIndex || !*result.builtIndex) {
 #ifdef KERYTHING_ENABLE_LOGGING
-        std::cerr << "GUI: failed to load saved index"
-                  << " deviceId=" << result.deviceId.toStdString()
-                  << " error=" << result.errorText.toStdString()
-                  << "\n";
+            std::cerr << "GUI: failed to load saved index"
+                      << " deviceId=" << result.deviceId.toStdString()
+                      << " error=" << result.errorText.toStdString()
+                      << "\n";
 #endif
+            startNextPendingIndexBuild();
+            return;
+        }
+
+        const bool supersededByScan =
+            activeScanDeviceIds_.contains(result.deviceId) ||
+            finalizingScanDeviceIds_.contains(result.deviceId) ||
+            indexController_->hasReadyDeviceByDeviceId(result.deviceId);
+
+        if (supersededByScan || !preferences_.isDeviceEnabled(result.deviceId)) {
+            result.builtIndex->reset();
+#if defined(__GLIBC__)
+            ::malloc_trim(0);
+#endif
+            startNextPendingIndexBuild();
+            return;
+        }
+
+        const std::optional<IndexedDevicePreference> preference =
+            preferences_.indexedDevicePreference(result.deviceId);
+
+        if (preference) {
+            (*result.builtIndex)->showOfflineResults = preference->showOfflineResults;
+        }
+
+        if (!indexController_->installBuiltDeviceIndex(std::move(*result.builtIndex))) {
+            startNextPendingIndexBuild();
+            return;
+        }
+
+        if (const std::optional<BlockDevice> blockDevice = knownDeviceById(result.deviceId)) {
+            updateIndexedDeviceRuntimeState(*blockDevice);
+        }
+
+        addLiveUpdateIndexedDevice(result.deviceId);
+
+        updateOpenPreferencesDialog();
+        Q_EMIT indexesChanged();
+        requestRefreshAllWindows();
+
+        requestWindowStatusMessage(
+            QStringLiteral("Loaded saved index."),
+            3000
+        );
+
+        startNextPendingIndexBuild();
         return;
     }
 
-    const std::optional<IndexedDevicePreference> preference =
-        preferences_.indexedDevicePreference(result.deviceId);
+    // FinalizeScan completion
+    finalizingScanDeviceIds_.remove(trackedDeviceId);
+    const bool wasCancelled = cancelledScanFinalizationDeviceIds_.remove(trackedDeviceId);
 
-    if (preference) {
-        result.snapshot->showOfflineResults = preference->showOfflineResults;
+    if (wasCancelled || !result.success || !result.builtIndex || !*result.builtIndex ||
+        !preferences_.isDeviceEnabled(result.deviceId)) {
+        if (result.builtIndex) {
+            result.builtIndex->reset();
+        }
+#if defined(__GLIBC__)
+        ::malloc_trim(0);
+#endif
+        if (!wasCancelled) {
+            indexController_->removeDeviceByDeviceId(result.deviceId);
+            updateOpenPreferencesDialog();
+            Q_EMIT indexesChanged();
+            requestRefreshAllWindows();
+        }
+        startNextPendingIndexBuild();
+        return;
     }
 
-    if (!indexController_->addDeviceFromCoreSnapshot(std::move(*result.snapshot))) {
+    if (const std::optional<IndexedDevicePreference> preference =
+            preferences_.indexedDevicePreference(result.deviceId)) {
+        (*result.builtIndex)->showOfflineResults = preference->showOfflineResults;
+    }
+
+    if (!indexController_->installBuiltDeviceIndex(std::move(*result.builtIndex))) {
+        startNextPendingIndexBuild();
         return;
+    }
+
+    if (result.deviceIdMatches) {
+        preferences_.markDeviceIndexed(result.deviceId);
+        addLiveUpdateIndexedDevice(result.deviceId);
+
+        if (!liveUpdatesEnabledForDevice(result.deviceId)) {
+            markIndexLiveUpdatesNotContinuous(
+                result.deviceId,
+                IndexStaleReason::LiveUpdatesDisabled
+            );
+        }
     }
 
     if (const std::optional<BlockDevice> blockDevice = knownDeviceById(result.deviceId)) {
         updateIndexedDeviceRuntimeState(*blockDevice);
     }
 
-    addLiveUpdateIndexedDevice(result.deviceId);
+    if (result.deviceIdMatches) {
+        markIndexDirtyForDevice(result.deviceId);
+        saveDirtyIndexesNow();
+    }
 
     updateOpenPreferencesDialog();
     Q_EMIT indexesChanged();
     requestRefreshAllWindows();
 
-    requestWindowStatusMessage(
-        QStringLiteral("Loaded saved index."),
-        3000
-    );
+    requestWindowStatusMessage(QStringLiteral("Index updated."), 3000);
+
+    startNextPendingIndexBuild();
+}
+
+bool AppController::hasPendingIndexSaves() const noexcept
+{
+    return indexSaveInFlight_ || !pendingIndexSaveDeviceIds_.isEmpty();
 }
 
 void AppController::maybeSaveIndexForDevice(const QString& deviceId)
@@ -2318,24 +2483,33 @@ void AppController::maybeSaveIndexForDevice(const QString& deviceId)
         return;
     }
 
-    std::optional<IndexController::CoreSnapshot> snapshot =
-        indexController_->coreSnapshotForDeviceId(deviceId);
-
-    if (!snapshot) {
-        return;
-    }
-
-    startAsyncIndexSave(deviceId, std::move(*snapshot));
+    enqueueAsyncIndexSave(deviceId);
 }
 
-void AppController::startAsyncIndexSave(
-    const QString& deviceId,
-    IndexController::CoreSnapshot snapshot
-) {
+void AppController::enqueueAsyncIndexSave(const QString& deviceId)
+{
     if (!indexPersistenceManager_ || deviceId.isEmpty()) {
         return;
     }
 
+    if (savingIndexDeviceIds_.contains(deviceId) ||
+        pendingIndexSaveDeviceIds_.contains(deviceId)) {
+        return;
+    }
+
+    pendingIndexSaveDeviceIds_.push_back(deviceId);
+    startNextPendingIndexSave();
+}
+
+void AppController::startNextPendingIndexSave()
+{
+    if (indexSaveInFlight_ || pendingIndexSaveDeviceIds_.isEmpty() ||
+        !indexController_ || !indexPersistenceManager_) {
+        return;
+    }
+
+    const QString deviceId = pendingIndexSaveDeviceIds_.takeFirst();
+    indexSaveInFlight_ = true;
     savingIndexDeviceIds_.insert(deviceId);
 
     auto* watcher = new QFutureWatcher<IndexSaveResult>(this);
@@ -2348,18 +2522,45 @@ void AppController::startAsyncIndexSave(
         &AppController::onAsyncIndexSaveFinished
     );
 
-    IndexPersistenceManager* persistenceManager = indexPersistenceManager_;
+    const QString indexDir = indexPersistenceManager_->indexDirectory();
+    IndexController* indexController = indexController_;
+    std::shared_ptr<SnapshotShutdownState> shutdownState = snapshotShutdownState_;
 
     watcher->setFuture(QtConcurrent::run(
-        [persistenceManager, snapshot = std::move(snapshot)]() mutable {
+        [indexDir, indexController, shutdownState, deviceId]() {
             IndexSaveResult result;
-            result.deviceId = snapshot.deviceId;
-            result.recordCount = static_cast<qsizetype>(snapshot.fileRecords.size());
-            result.stringPoolBytes = static_cast<qsizetype>(snapshot.stringPool.size());
+            result.deviceId = deviceId;
+
+            std::optional<IndexController::CoreSnapshot> snapshot;
+            {
+                std::lock_guard lock(shutdownState->mutex);
+                if (shutdownState->shuttingDown) {
+                    result.skipped = true;
+                    return result;
+                }
+                snapshot = indexController->coreSnapshotForDeviceId(deviceId);
+            }
+
+            if (!snapshot) {
+                result.skipped = true;
+                return result;
+            }
+
+            result.recordCount = static_cast<qsizetype>(snapshot->fileRecords.size());
+            result.stringPoolBytes = static_cast<qsizetype>(snapshot->stringPool.size());
 
             QString errorText;
-            result.success = persistenceManager->saveCoreSnapshot(snapshot, &errorText);
+            result.success = IndexPersistenceManager::saveCoreSnapshotToDirectory(
+                indexDir,
+                *snapshot,
+                &errorText
+            );
             result.errorText = errorText;
+
+            snapshot.reset();
+#if defined(__GLIBC__)
+            ::malloc_trim(0);
+#endif
 
             return result;
         }
@@ -2377,36 +2578,37 @@ void AppController::onAsyncIndexSaveFinished()
 
     const QString trackedDeviceId = indexSaveDeviceIdsByWatcher_.take(watcher);
     savingIndexDeviceIds_.remove(trackedDeviceId);
+    indexSaveInFlight_ = false;
 
     const IndexSaveResult result = watcher->result();
     watcher->deleteLater();
 
-    if (!result.success) {
+    if (!result.skipped && !result.success) {
         std::cerr << "GUI: failed to save index"
                   << " deviceId=" << result.deviceId.toStdString()
                   << " error=" << result.errorText.toStdString()
                   << "\n";
         dirtyIndexDeviceIds_.insert(result.deviceId);
         scheduleDirtyIndexSave();
-        return;
-    }
-
+    } else if (!result.skipped) {
 #ifdef KERYTHING_ENABLE_LOGGING
-    std::cout << "GUI: saved index"
+        std::cout << "GUI: saved index"
                   << " deviceId=" << result.deviceId.toStdString()
                   << " records=" << result.recordCount
                   << " stringPoolBytes=" << result.stringPoolBytes
                   << "\n";
 #endif
+        updateOpenPreferencesDialog();
 
-    updateOpenPreferencesDialog();
-
-    if (dirtyIndexDeviceIds_.contains(result.deviceId)) {
-        scheduleDirtyIndexSave();
+        if (dirtyIndexDeviceIds_.contains(result.deviceId)) {
+            scheduleDirtyIndexSave();
+        }
     }
 
+    startNextPendingIndexSave();
+
     if (quitAfterPendingIndexSaves_) {
-        if (savingIndexDeviceIds_.isEmpty()) {
+        if (!hasPendingIndexSaves()) {
             finishQuitApplication();
         } else {
             updateSavingBeforeQuitDialog();
@@ -2643,7 +2845,8 @@ qsizetype AppController::scanEnabledKnownDevices(
             continue;
         }
 
-        if (activeScanDeviceIds_.contains(blockDevice.deviceId)) {
+        if (activeScanDeviceIds_.contains(blockDevice.deviceId) ||
+            finalizingScanDeviceIds_.contains(blockDevice.deviceId)) {
 #ifdef KERYTHING_ENABLE_LOGGING
             std::cout << "GUI: skipping scan because device is already queued/scanning deviceId="
                       << blockDevice.deviceId.toStdString()
@@ -2851,6 +3054,20 @@ void AppController::cancelActiveScansForDevice(const QString& deviceId, bool rem
 
     activeScanDeviceIds_.remove(deviceId);
 
+    for (auto it = pendingIndexBuilds_.begin(); it != pendingIndexBuilds_.end(); ) {
+        if (it->deviceId == deviceId && it->kind == IndexBuildKind::FinalizeScan) {
+            finalizingScanDeviceIds_.remove(deviceId);
+            it = pendingIndexBuilds_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    if (indexBuildInFlight_ && activeIndexBuildDeviceId_ == deviceId &&
+        finalizingScanDeviceIds_.contains(deviceId)) {
+        cancelledScanFinalizationDeviceIds_.insert(deviceId);
+    }
+
     if (removeDeviceIndex) {
         indexController_->removeDeviceByDeviceId(deviceId);
         removeLiveUpdateIndexedDevice(deviceId);
@@ -2971,7 +3188,7 @@ bool AppController::requestScanForDeviceId(const QString& deviceId)
         return false;
     }
 
-    if (activeScanDeviceIds_.contains(deviceId)) {
+    if (activeScanDeviceIds_.contains(deviceId) || finalizingScanDeviceIds_.contains(deviceId)) {
 #ifdef KERYTHING_ENABLE_LOGGING
         std::cout << "GUI: skipping requested scan because device is already queued/scanning deviceId="
                   << deviceId.toStdString()

@@ -2825,10 +2825,21 @@ public:
         Regex
     };
 
+    struct SearchCancelContext {
+        const std::atomic<uint64_t>* generation = nullptr;
+        uint64_t expectedGeneration = 0;
+
+        [[nodiscard]] bool isCancelled() const noexcept {
+            return generation != nullptr &&
+                   generation->load(std::memory_order_relaxed) != expectedGeneration;
+        }
+    };
+
     struct SearchOptions {
         bool matchCase = false;
         bool matchWholeWord = false;
         bool useRegex = false;
+        SearchCancelContext cancel{};
     };
 
     struct SearchDiagnostics {
@@ -2942,6 +2953,13 @@ public:
         Qt::SortOrder sortOrder,
         SortScratch& scratch
     ) const;
+    std::vector<RecordHandle> sortSearchResults(
+        std::vector<RecordHandle> results,
+        int column,
+        Qt::SortOrder sortOrder,
+        SortScratch& scratch,
+        SearchCancelContext cancel
+    ) const;
     void resolveParentPointersByRequestId(quint32 requestId);
     void buildLowercaseStringPoolByRequestId(quint32 requestId);
     void sortByNameAscendingParallelByRequestId(quint32 requestId);
@@ -2949,6 +2967,18 @@ public:
     void buildBigramIndexParallelByRequestId(quint32 requestId);
     void buildExtensionIndexByRequestId(quint32 requestId);
     void setReadyState(quint32 requestId, bool isReady);
+    std::unique_ptr<DeviceIndex> takeScannedDeviceForFinalization(
+        quint32 requestId,
+        QString* errorText = nullptr
+    );
+    static std::unique_ptr<DeviceIndex> finalizeScannedDeviceIndex(
+        std::unique_ptr<DeviceIndex> deviceIndex
+    );
+    static std::unique_ptr<DeviceIndex> buildDeviceIndexFromCoreSnapshot(
+        CoreSnapshot snapshot
+    );
+    bool installBuiltDeviceIndex(std::unique_ptr<DeviceIndex> builtIndex);
+    [[nodiscard]] bool hasReadyDeviceByDeviceId(const QString& deviceId) const;
     bool setStaleReasonsByDeviceId(const QString& deviceId, IndexStaleReason reasons);
     bool addStaleReasonByDeviceId(const QString& deviceId, IndexStaleReason reason);
     bool clearStaleReasonByDeviceId(const QString& deviceId, IndexStaleReason reason);

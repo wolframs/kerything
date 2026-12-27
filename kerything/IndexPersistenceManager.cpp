@@ -16,17 +16,29 @@
 namespace {
     constexpr quint32 FormatMagic = 0x4B495831; // "KIX1"
     constexpr quint32 FormatVersion = 1;
+    constexpr std::size_t RawIoChunkBytes = 64 * 1024 * 1024;
 
     template <typename T>
     void writeVector(QDataStream& out, const std::vector<T>& vector)
     {
         out << static_cast<quint64>(vector.size());
 
-        if (!vector.empty()) {
-            out.writeRawData(
-                reinterpret_cast<const char*>(vector.data()),
-                static_cast<qsizetype>(vector.size() * sizeof(T))
-            );
+        if (vector.empty()) {
+            return;
+        }
+
+        const char* data = reinterpret_cast<const char*>(vector.data());
+        std::size_t remaining = vector.size() * sizeof(T);
+
+        while (remaining > 0) {
+            const std::size_t chunk = std::min(remaining, RawIoChunkBytes);
+            const qsizetype written = out.writeRawData(data, static_cast<qsizetype>(chunk));
+            if (written != static_cast<qsizetype>(chunk)) {
+                out.setStatus(QDataStream::WriteFailed);
+                return;
+            }
+            data += chunk;
+            remaining -= chunk;
         }
     }
 
@@ -43,9 +55,16 @@ namespace {
         vector.resize(static_cast<std::size_t>(size));
 
         if (!vector.empty()) {
-            const qsizetype bytes = static_cast<qsizetype>(vector.size() * sizeof(T));
-            if (in.readRawData(reinterpret_cast<char*>(vector.data()), bytes) != bytes) {
-                return false;
+            char* data = reinterpret_cast<char*>(vector.data());
+            std::size_t remaining = vector.size() * sizeof(T);
+
+            while (remaining > 0) {
+                const std::size_t chunk = std::min(remaining, RawIoChunkBytes);
+                if (in.readRawData(data, static_cast<qsizetype>(chunk)) != static_cast<qsizetype>(chunk)) {
+                    return false;
+                }
+                data += chunk;
+                remaining -= chunk;
             }
         }
 
@@ -151,15 +170,30 @@ QString IndexPersistenceManager::fileSafeDeviceId(const QString& deviceId)
     return QString::fromLatin1(hash);
 }
 
+QString IndexPersistenceManager::pathForDeviceIdInDirectory(
+    const QString& indexDir,
+    const QString& deviceId
+) {
+    return QDir(indexDir).filePath(fileSafeDeviceId(deviceId) + QStringLiteral(".kix"));
+}
+
 QString IndexPersistenceManager::pathForDeviceId(const QString& deviceId) const
 {
-    return QDir(indexDirectory()).filePath(fileSafeDeviceId(deviceId) + QStringLiteral(".kix"));
+    return pathForDeviceIdInDirectory(indexDirectory(), deviceId);
 }
 
 bool IndexPersistenceManager::saveCoreSnapshot(
     const IndexController::CoreSnapshot& snapshot,
     QString* errorText
 ) const {
+    return saveCoreSnapshotToDirectory(indexDirectory(), snapshot, errorText);
+}
+
+bool IndexPersistenceManager::saveCoreSnapshotToDirectory(
+    const QString& indexDir,
+    const IndexController::CoreSnapshot& snapshot,
+    QString* errorText
+) {
     if (snapshot.deviceId.isEmpty()) {
         if (errorText) {
             *errorText = QStringLiteral("Device ID is empty.");
@@ -168,7 +202,7 @@ bool IndexPersistenceManager::saveCoreSnapshot(
         return false;
     }
 
-    QDir dir(indexDirectory());
+    QDir dir(indexDir);
     if (!dir.exists() && !dir.mkpath(QStringLiteral("."))) {
         if (errorText) {
             *errorText = QStringLiteral("Could not create index directory: %1").arg(dir.absolutePath());
@@ -177,7 +211,7 @@ bool IndexPersistenceManager::saveCoreSnapshot(
         return false;
     }
 
-    QSaveFile file(pathForDeviceId(snapshot.deviceId));
+    QSaveFile file(pathForDeviceIdInDirectory(indexDir, snapshot.deviceId));
     if (!file.open(QIODevice::WriteOnly)) {
         if (errorText) {
             *errorText = file.errorString();
@@ -233,7 +267,15 @@ std::optional<IndexController::CoreSnapshot> IndexPersistenceManager::loadCoreSn
     const QString& deviceId,
     QString* errorText
 ) const {
-    QFile file(pathForDeviceId(deviceId));
+    return loadCoreSnapshotFromDirectory(indexDirectory(), deviceId, errorText);
+}
+
+std::optional<IndexController::CoreSnapshot> IndexPersistenceManager::loadCoreSnapshotFromDirectory(
+    const QString& indexDir,
+    const QString& deviceId,
+    QString* errorText
+) {
+    QFile file(pathForDeviceIdInDirectory(indexDir, deviceId));
     if (!file.open(QIODevice::ReadOnly)) {
         if (errorText) {
             *errorText = file.errorString();
