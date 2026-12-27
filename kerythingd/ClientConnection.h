@@ -18,13 +18,21 @@
 #include <QHash>
 #include <QSet>
 #include <QThread>
+#include <functional>
 #include <memory>
+#include <optional>
 
 class ClientConnection final : public QObject {
     Q_OBJECT
 
 public:
-    explicit ClientConnection(QLocalSocket* socket, QObject* parent = nullptr);
+    using KnownDeviceLookupFn = std::function<std::optional<BlockDevice>(const QString&)>;
+
+    explicit ClientConnection(
+        QLocalSocket* socket,
+        KnownDeviceLookupFn deviceLookup = {},
+        QObject* parent = nullptr
+    );
     ~ClientConnection() override;
 
     bool sendRawFrame(const QByteArray& frame);
@@ -85,6 +93,7 @@ private:
     void cancelAllJobs(bool closeBackpressure);
 
     QPointer<QLocalSocket> socket_;
+    KnownDeviceLookupFn deviceLookup_;
     SocketFramer framer_;
 
     std::shared_ptr<ScanBackpressure> backpressure_;

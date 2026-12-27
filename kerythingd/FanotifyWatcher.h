@@ -26,6 +26,7 @@ public:
     ~FanotifyWatcher() override;
 
     [[nodiscard]] bool start();
+    void stop();
     [[nodiscard]] bool isRunning() const noexcept;
 
     [[nodiscard]] QString deviceId() const;
@@ -50,6 +51,7 @@ private:
     int fanotifyFd_ = -1;
     QSocketNotifier* notifier_ = nullptr;
     QTimer batchTimer_;
+    std::vector<char> readBuffer_;
     std::vector<LiveUpdateEvent> pendingEvents_;
 };
 

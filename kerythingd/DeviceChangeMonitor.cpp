@@ -110,11 +110,19 @@ bool DeviceChangeMonitor::initMountMonitor()
 
 void DeviceChangeMonitor::onUdevActivated()
 {
-    while (udev_device* device = udev_monitor_receive_device(udevMonitor_)) {
-        const char* action = udev_device_get_action(device);
-        const char* devnode = udev_device_get_devnode(device);
+    static constexpr int MaxUdevEventsPerTurn = 256;
+    bool receivedAny = false;
+    int processed = 0;
+
+    while (processed < MaxUdevEventsPerTurn) {
+        udev_device* device = udev_monitor_receive_device(udevMonitor_);
+        if (!device) {
+            break;
+        }
 
 #ifdef KERYTHING_ENABLE_LOGGING
+        const char* action = udev_device_get_action(device);
+        const char* devnode = udev_device_get_devnode(device);
         std::cout << "udev block event action="
                   << (action ? action : "")
                   << " devnode="
@@ -123,6 +131,11 @@ void DeviceChangeMonitor::onUdevActivated()
 #endif
 
         udev_device_unref(device);
+        receivedAny = true;
+        ++processed;
+    }
+
+    if (receivedAny) {
         Q_EMIT devicesMayHaveChanged();
     }
 }
@@ -133,10 +146,15 @@ void DeviceChangeMonitor::onMountActivated()
      * Drain pending mount-monitor events. We don't need event details because
      * the daemon already rebuilds the authoritative snapshot afterwards.
      */
+    bool changedAny = false;
     while (mnt_monitor_next_change(mountMonitor_, nullptr, nullptr) == 0) {
 #ifdef KERYTHING_ENABLE_LOGGING
         std::cout << "mount table changed\n";
 #endif
+        changedAny = true;
+    }
+
+    if (changedAny) {
         Q_EMIT devicesMayHaveChanged();
     }
 }

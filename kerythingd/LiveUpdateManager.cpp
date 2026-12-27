@@ -13,6 +13,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QMetaObject>
 #include <QSet>
 #include <QTextStream>
 
@@ -106,10 +107,15 @@ namespace {
 
     const LiveUpdateEventInfo* firstRawInfoOfType(
         const LiveUpdateEvent& event,
-        const QString& infoType)
+        quint8 rawType,
+        const QString& fallbackInfoType)
     {
         for (const LiveUpdateEventInfo& info : event.infos) {
-            if (info.infoType == infoType) {
+            if (info.rawInfoType != 0) {
+                if (info.rawInfoType == rawType) {
+                    return &info;
+                }
+            } else if (info.infoType == fallbackInfoType) {
                 return &info;
             }
         }
@@ -119,15 +125,23 @@ namespace {
 
     const LiveUpdateEventInfo* firstRawDirectoryEntryInfo(const LiveUpdateEvent& event)
     {
-        if (const LiveUpdateEventInfo* info = firstRawInfoOfType(event, QStringLiteral("DFID_NAME"))) {
+        for (const LiveUpdateEventInfo& info : event.infos) {
+            if (info.rawInfoType == FAN_EVENT_INFO_TYPE_DFID_NAME ||
+                info.rawInfoType == FAN_EVENT_INFO_TYPE_OLD_DFID_NAME ||
+                info.rawInfoType == FAN_EVENT_INFO_TYPE_NEW_DFID_NAME) {
+                return &info;
+            }
+        }
+
+        if (const LiveUpdateEventInfo* info = firstRawInfoOfType(event, FAN_EVENT_INFO_TYPE_DFID_NAME, QStringLiteral("DFID_NAME"))) {
             return info;
         }
 
-        if (const LiveUpdateEventInfo* info = firstRawInfoOfType(event, QStringLiteral("OLD_DFID_NAME"))) {
+        if (const LiveUpdateEventInfo* info = firstRawInfoOfType(event, FAN_EVENT_INFO_TYPE_OLD_DFID_NAME, QStringLiteral("OLD_DFID_NAME"))) {
             return info;
         }
 
-        if (const LiveUpdateEventInfo* info = firstRawInfoOfType(event, QStringLiteral("NEW_DFID_NAME"))) {
+        if (const LiveUpdateEventInfo* info = firstRawInfoOfType(event, FAN_EVENT_INFO_TYPE_NEW_DFID_NAME, QStringLiteral("NEW_DFID_NAME"))) {
             return info;
         }
 
@@ -295,7 +309,7 @@ namespace {
         }
 
         const ResolvedFanotifyHandle parent =
-            resolver.resolveObjectHandle(entryInfo->handle, entryInfo->handleType);
+            resolver.resolveParentHandle(entryInfo->handle, entryInfo->handleType);
 
         if (parent.ok) {
             operation.parentInode = parent.inode;
@@ -338,26 +352,26 @@ namespace {
             return operation;
         }
 
-        const ResolvedFanotifyHandle child =
-            resolver.resolveChildByParentHandleAndName(
+        // Combined single open_by_handle_at (or batch-cache hit) + fstatat.
+        const ResolvedFanotifyParentAndChild resolved =
+            resolver.resolveParentAndChildByParentHandleAndName(
                 entryInfo->handle,
                 entryInfo->handleType,
                 entryInfo->name
             );
 
-        if (!child.ok) {
+        if (!resolved.child.ok) {
             operation.kind = LiveUpdateOperationKind::Ignored;
             operation.reason = QStringLiteral("entry no longer exists: %1")
-                .arg(child.errorText);
+                .arg(resolved.child.errorText);
             return operation;
         }
 
-        const ResolvedFanotifyHandle parent =
-            resolver.resolveObjectHandle(entryInfo->handle, entryInfo->handleType);
-
-        if (parent.ok) {
-            operation.parentInode = parent.inode;
+        if (resolved.parent.ok) {
+            operation.parentInode = resolved.parent.inode;
         }
+
+        const ResolvedFanotifyHandle& child = resolved.child;
 
         /*
          * A Btrfs subvolume boundary looks like a directory with object id 256
@@ -463,7 +477,8 @@ namespace {
         }
 
         if (event.mask & (FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_MODIFY)) {
-            const LiveUpdateEventInfo* objectInfo = firstRawInfoOfType(event, QStringLiteral("FID"));
+            const LiveUpdateEventInfo* objectInfo =
+                firstRawInfoOfType(event, FAN_EVENT_INFO_TYPE_FID, QStringLiteral("FID"));
 
             LiveUpdateOperation operation;
             operation.kind = LiveUpdateOperationKind::MetadataChanged;
@@ -551,23 +566,220 @@ namespace {
         std::cout << "\n";
     }
 
-    QByteArray operationObjectKey(const LiveUpdateOperation& operation)
+    struct RawHandleKey {
+        qint32 handleType = 0;
+        QByteArray handle;
+
+        bool operator==(const RawHandleKey&) const noexcept = default;
+    };
+
+    std::size_t qHash(const RawHandleKey& k, std::size_t seed = 0) noexcept
     {
-        QByteArray key = QByteArray::number(static_cast<qulonglong>(operation.fsNamespace));
-        key.append('\0');
-        key.append(QByteArray::number(static_cast<qulonglong>(operation.inode)));
-        return key;
+        return qHashMulti(seed, k.handleType, k.handle);
+    }
+
+    struct RawDirEntryKey {
+        qint32 parentHandleType = 0;
+        QByteArray parentHandle;
+        QString name;
+
+        bool operator==(const RawDirEntryKey&) const noexcept = default;
+    };
+
+    std::size_t qHash(const RawDirEntryKey& k, std::size_t seed = 0) noexcept
+    {
+        return qHashMulti(seed, k.parentHandleType, k.parentHandle, k.name);
+    }
+
+    // Pre-coalesces raw fanotify events BEFORE invoking open_by_handle_at:
+    // - Collapses repeated FAN_MODIFY/FAN_CLOSE_WRITE/FAN_ATTRIB per binary FID
+    //   handle (keeping only the latest event).
+    // - Cancels ephemeral CREATE -> DELETE/MOVED_FROM pairs on the same
+    //   (parentHandle, name) while preserving MOVED_TO -> DELETE (which may have
+    //   overwritten a pre-existing file) and DELETE -> CREATE/MOVED_TO pairs.
+    std::vector<uint8_t> selectRawEventsToResolve(const std::vector<LiveUpdateEvent>& events)
+    {
+        enum class DirEntryState : quint8 {
+            None = 0,
+            CreatedOnly,
+            MovedToOnly,
+            Deleted,
+            DeletedThenUpserted,
+        };
+
+        struct DirEntryTracker {
+            DirEntryState state = DirEntryState::None;
+            std::size_t deleteIdx = 0;
+            std::size_t upsertIdx = 0;
+        };
+
+        std::vector<uint8_t> keep(events.size(), 0);
+        QHash<RawHandleKey, std::size_t> lastMetadataIdx;
+        QHash<RawDirEntryKey, DirEntryTracker> dirEntryTrackers;
+
+        for (std::size_t i = 0; i < events.size(); ++i) {
+            const LiveUpdateEvent& event = events[i];
+
+            if (event.mask & FAN_Q_OVERFLOW) {
+                keep[i] = 1;
+                continue;
+            }
+
+            const bool isMovedFrom = (event.mask & FAN_MOVED_FROM) != 0;
+            const bool isMovedTo = !isMovedFrom && (event.mask & FAN_MOVED_TO) != 0;
+            const bool isSelfEvent = !isMovedFrom && !isMovedTo &&
+                                     (event.mask & (FAN_DELETE_SELF | FAN_MOVE_SELF)) != 0;
+            const bool isDelete = !isMovedFrom && !isMovedTo && !isSelfEvent &&
+                                  (event.mask & FAN_DELETE) != 0;
+            const bool isCreate = !isMovedFrom && !isMovedTo && !isSelfEvent && !isDelete &&
+                                  (event.mask & FAN_CREATE) != 0;
+
+            if (isSelfEvent) {
+                continue;
+            }
+
+            if (isMovedFrom || isMovedTo || isDelete || isCreate) {
+                const LiveUpdateEventInfo* entryInfo = firstRawDirectoryEntryInfo(event);
+                if (!entryInfo) {
+                    keep[i] = 1;
+                    continue;
+                }
+
+                const RawDirEntryKey key{
+                    entryInfo->handleType,
+                    entryInfo->handle,
+                    entryInfo->name
+                };
+                DirEntryTracker& tracker = dirEntryTrackers[key];
+
+                if (isMovedFrom || isDelete) {
+                    switch (tracker.state) {
+                        case DirEntryState::None:
+                            tracker.state = DirEntryState::Deleted;
+                            tracker.deleteIdx = i;
+                            keep[i] = 1;
+                            break;
+                        case DirEntryState::CreatedOnly:
+                            // Net no-op: created and deleted within the same batch.
+                            keep[tracker.upsertIdx] = 0;
+                            tracker.state = DirEntryState::None;
+                            break;
+                        case DirEntryState::MovedToOnly:
+                            // MovedTo may have overwritten a pre-existing entry; keep Delete.
+                            keep[tracker.upsertIdx] = 0;
+                            tracker.state = DirEntryState::Deleted;
+                            tracker.deleteIdx = i;
+                            keep[i] = 1;
+                            break;
+                        case DirEntryState::Deleted:
+                            break;
+                        case DirEntryState::DeletedThenUpserted:
+                            keep[tracker.upsertIdx] = 0;
+                            tracker.state = DirEntryState::Deleted;
+                            break;
+                    }
+                } else if (isCreate) {
+                    switch (tracker.state) {
+                        case DirEntryState::None:
+                            tracker.state = DirEntryState::CreatedOnly;
+                            tracker.upsertIdx = i;
+                            keep[i] = 1;
+                            break;
+                        case DirEntryState::CreatedOnly:
+                        case DirEntryState::MovedToOnly:
+                            keep[tracker.upsertIdx] = 0;
+                            tracker.upsertIdx = i;
+                            keep[i] = 1;
+                            break;
+                        case DirEntryState::Deleted:
+                            tracker.state = DirEntryState::DeletedThenUpserted;
+                            tracker.upsertIdx = i;
+                            keep[i] = 1;
+                            break;
+                        case DirEntryState::DeletedThenUpserted:
+                            keep[tracker.upsertIdx] = 0;
+                            tracker.upsertIdx = i;
+                            keep[i] = 1;
+                            break;
+                    }
+                } else {
+                    // isMovedTo
+                    switch (tracker.state) {
+                        case DirEntryState::None:
+                            tracker.state = DirEntryState::MovedToOnly;
+                            tracker.upsertIdx = i;
+                            keep[i] = 1;
+                            break;
+                        case DirEntryState::CreatedOnly:
+                        case DirEntryState::MovedToOnly:
+                            keep[tracker.upsertIdx] = 0;
+                            tracker.upsertIdx = i;
+                            keep[i] = 1;
+                            break;
+                        case DirEntryState::Deleted:
+                            tracker.state = DirEntryState::DeletedThenUpserted;
+                            tracker.upsertIdx = i;
+                            keep[i] = 1;
+                            break;
+                        case DirEntryState::DeletedThenUpserted:
+                            keep[tracker.upsertIdx] = 0;
+                            tracker.upsertIdx = i;
+                            keep[i] = 1;
+                            break;
+                    }
+                }
+                continue;
+            }
+
+            if (event.mask & (FAN_CLOSE_WRITE | FAN_ATTRIB | FAN_MODIFY)) {
+                const LiveUpdateEventInfo* objectInfo =
+                    firstRawInfoOfType(event, FAN_EVENT_INFO_TYPE_FID, QStringLiteral("FID"));
+                if (!objectInfo) {
+                    continue;
+                }
+
+                const RawHandleKey key{objectInfo->handleType, objectInfo->handle};
+                const auto it = lastMetadataIdx.find(key);
+                if (it != lastMetadataIdx.end()) {
+                    keep[it.value()] = 0;
+                    it.value() = i;
+                } else {
+                    lastMetadataIdx.insert(key, i);
+                }
+                keep[i] = 1;
+            }
+        }
+
+        return keep;
+    }
+
+    struct ObjectKey {
+        quint64 fsNamespace = 0;
+        quint64 inode = 0;
+
+        bool operator==(const ObjectKey&) const noexcept = default;
+    };
+
+    std::size_t qHash(const ObjectKey& key, std::size_t seed = 0) noexcept
+    {
+        return qHashMulti(seed, key.fsNamespace, key.inode);
     }
 
     std::vector<LiveUpdateOperation> coalesceOperations(
         const std::vector<LiveUpdateOperation>& operations)
     {
-        QSet<QByteArray> upsertObjects;
+        enum class ObjectState : quint8 {
+            Upserted = 1,
+            MetadataEmitted = 2,
+        };
+
+        QHash<ObjectKey, ObjectState> objectStates;
+        objectStates.reserve(static_cast<qsizetype>(operations.size()));
         bool hasResolvedDeleteEntry = false;
 
         for (const LiveUpdateOperation& operation : operations) {
             if (operation.kind == LiveUpdateOperationKind::Upsert && operation.inode != 0) {
-                upsertObjects.insert(operationObjectKey(operation));
+                objectStates.insert(ObjectKey{operation.fsNamespace, operation.inode}, ObjectState::Upserted);
             }
             else if (operation.kind == LiveUpdateOperationKind::DeleteEntry) {
                 if (operation.parentInode != 0) {
@@ -579,14 +791,7 @@ namespace {
         std::vector<LiveUpdateOperation> coalescedReverse;
         coalescedReverse.reserve(operations.size());
 
-        /*
-         * Walk backwards so the last metadata snapshot for each filesystem object
-         * wins. This is important with FAN_MODIFY, where a busy writer can produce
-         * many metadata events for the same file in one fanotify batch.
-         *
-         * For Btrfs, object identity is (root/subvolume id, inode), not inode alone.
-         */
-        QSet<QByteArray> emittedMetadataObjects;
+        bool emittedNeedsRescan = false;
 
         for (auto it = operations.rbegin(); it != operations.rend(); ++it) {
             const LiveUpdateOperation& operation = *it;
@@ -595,22 +800,26 @@ namespace {
                 continue;
             }
 
+            if (operation.kind == LiveUpdateOperationKind::NeedsRescan) {
+                if (emittedNeedsRescan) {
+                    continue;
+                }
+                emittedNeedsRescan = true;
+                coalescedReverse.push_back(operation);
+                continue;
+            }
+
             if (operation.kind == LiveUpdateOperationKind::MetadataChanged) {
                 if (operation.inode == 0) {
                     continue;
                 }
 
-                const QByteArray objectKey = operationObjectKey(operation);
-
-                if (upsertObjects.contains(objectKey)) {
+                const ObjectKey key{operation.fsNamespace, operation.inode};
+                if (objectStates.contains(key)) {
                     continue;
                 }
 
-                if (emittedMetadataObjects.contains(objectKey)) {
-                    continue;
-                }
-
-                emittedMetadataObjects.insert(objectKey);
+                objectStates.insert(key, ObjectState::MetadataEmitted);
                 coalescedReverse.push_back(operation);
                 continue;
             }
@@ -650,10 +859,115 @@ namespace {
     }
 }
 
+FanotifyResolveWorker::FanotifyResolveWorker(QObject* parent)
+    : QObject(parent)
+{
+}
+
+FanotifyResolveWorker::~FanotifyResolveWorker()
+{
+    resolversByWatcherId_.clear();
+}
+
+void FanotifyResolveWorker::registerWatcher(quint64 watcherId, const QString& mountPoint)
+{
+    resolversByWatcherId_[watcherId] = std::make_unique<FanotifyHandleResolver>(mountPoint);
+}
+
+void FanotifyResolveWorker::unregisterWatcher(quint64 watcherId)
+{
+    resolversByWatcherId_.erase(watcherId);
+}
+
+void FanotifyResolveWorker::resolveBatch(
+    quint64 watcherId,
+    QString deviceId,
+    QString mountPoint,
+    QString fsType,
+    bool isBtrfs,
+    quint64 watchedFsNamespace,
+    std::vector<LiveUpdateEvent> events)
+{
+    Q_UNUSED(fsType);
+
+    auto resolverIt = resolversByWatcherId_.find(watcherId);
+    if (resolverIt == resolversByWatcherId_.end() || !resolverIt->second) {
+        return;
+    }
+
+    FanotifyHandleResolver& resolver = *resolverIt->second;
+
+    const std::vector<uint8_t> keep = selectRawEventsToResolve(events);
+
+    std::vector<LiveUpdateOperation> operations;
+    operations.reserve(events.size());
+
+    for (std::size_t i = 0; i < events.size(); ++i) {
+        if (!keep[i]) {
+            continue;
+        }
+        operations.push_back(operationFromEvent(
+            resolver,
+            events[i],
+            isBtrfs,
+            watchedFsNamespace
+        ));
+    }
+
+    resolver.clearBatchCache();
+
+    operations = coalesceOperations(operations);
+
+    auto batch = std::make_shared<ResolvedFanotifyBatch>();
+    batch->watcherId = watcherId;
+    batch->deviceId = std::move(deviceId);
+    batch->mountPoint = std::move(mountPoint);
+
+    for (const LiveUpdateOperation& operation : operations) {
+#ifdef KERYTHING_ENABLE_LOGGING
+        logOperation(operation);
+#endif
+        if (operation.kind == LiveUpdateOperationKind::NeedsRescan && !batch->needsRescan) {
+            batch->needsRescan = true;
+            batch->needsRescanReason = operation.reason.isEmpty()
+                ? QStringLiteral("live update operation requires rescan")
+                : operation.reason;
+        }
+    }
+
+    batch->operations = std::move(operations);
+#ifdef KERYTHING_ENABLE_LOGGING
+    batch->rawEvents = std::move(events);
+#endif
+
+    Q_EMIT batchResolved(std::move(batch));
+}
+
 LiveUpdateManager::LiveUpdateManager(QObject* parent)
     : QObject(parent)
 {
     cleanupStaleInternalBtrfsMounts();
+
+    qRegisterMetaType<std::shared_ptr<ResolvedFanotifyBatch>>("std::shared_ptr<ResolvedFanotifyBatch>");
+
+    resolverWorker_ = new FanotifyResolveWorker();
+    resolverWorker_->moveToThread(&resolverThread_);
+
+    connect(&resolverThread_, &QThread::finished,
+            resolverWorker_, &QObject::deleteLater);
+    connect(resolverWorker_, &FanotifyResolveWorker::batchResolved,
+            this, &LiveUpdateManager::onBatchResolved,
+            Qt::QueuedConnection);
+
+    resolverThread_.setObjectName(QStringLiteral("FanotifyResolver"));
+    resolverThread_.start();
+}
+
+LiveUpdateManager::~LiveUpdateManager()
+{
+    stopAll();
+    resolverThread_.quit();
+    resolverThread_.wait();
 }
 
 void LiveUpdateManager::setKnownDevices(const std::vector<BlockDevice>& devices)
@@ -717,7 +1031,7 @@ std::vector<LiveUpdateStatusSnapshot> LiveUpdateManager::currentStatusSnapshots(
     snapshots.reserve(static_cast<std::size_t>(watchersByKey_.size()));
 
     for (auto it = watchersByKey_.cbegin(); it != watchersByKey_.cend(); ++it) {
-        const FanotifyWatcher* watcher = it.value();
+        const FanotifyWatcher* watcher = it.value().watcher;
         if (!watcher) {
             continue;
         }
@@ -1011,6 +1325,10 @@ bool LiveUpdateManager::ensureInternalBtrfsMountRoot()
 {
     const QString root = QStringLiteral("/run/kerythingd/btrfs-live");
 
+    if (internalBtrfsMountRootPrepared_ && isMountPoint(root)) {
+        return true;
+    }
+
     QDir dir;
     if (!dir.mkpath(root)) {
         std::cerr << "Btrfs live updates: failed to create internal mount root "
@@ -1067,6 +1385,7 @@ bool LiveUpdateManager::ensureInternalBtrfsMountRoot()
      * device mount, so it should remain writable unless /run itself is broken.
      */
     setDirectoryOwnerOnlyPermissions(root);
+    internalBtrfsMountRootPrepared_ = true;
 
     return true;
 }
@@ -1150,11 +1469,20 @@ std::optional<QString> LiveUpdateManager::ensureBtrfsTopLevelMountForDevice(cons
         return std::nullopt;
     }
 
+    const QString mountPoint = internalBtrfsTopLevelMountPointForDevice(device);
+
+    // Check reuse BEFORE ensureInternalBtrfsMountRoot() so already-mounted
+    // Btrfs watchers never re-issue mount(MS_PRIVATE | MS_REC).
+    if (internalBtrfsMountPoints_.contains(mountPoint)) {
+        if (isMountPoint(mountPoint)) {
+            return mountPoint;
+        }
+        internalBtrfsMountPoints_.remove(mountPoint);
+    }
+
     if (!ensureInternalBtrfsMountRoot()) {
         return std::nullopt;
     }
-
-    const QString mountPoint = internalBtrfsTopLevelMountPointForDevice(device);
 
     QDir dir;
     if (!dir.mkpath(mountPoint)) {
@@ -1162,15 +1490,6 @@ std::optional<QString> LiveUpdateManager::ensureBtrfsTopLevelMountForDevice(cons
                   << mountPoint.toStdString()
                   << "\n";
         return std::nullopt;
-    }
-
-    /*
-     * If this daemon instance already mounted it, reuse it. Do this before
-     * chmod'ing mountPoint because chmod would affect the read-only mounted
-     * filesystem root, not the underlying /run directory.
-     */
-    if (internalBtrfsMountPoints_.contains(mountPoint)) {
-        return mountPoint;
     }
 
     const QByteArray mountPointNative = QFile::encodeName(mountPoint);
@@ -1311,7 +1630,7 @@ void LiveUpdateManager::unmountInternalBtrfsMountIfUnused(const QString& mountPo
     }
 
     for (auto it = watchersByKey_.cbegin(); it != watchersByKey_.cend(); ++it) {
-        const FanotifyWatcher* watcher = it.value();
+        const FanotifyWatcher* watcher = it.value().watcher;
 
         if (watcher && watcher->mountPoint() == mountPoint) {
             return;
@@ -1440,6 +1759,7 @@ void LiveUpdateManager::startWatcherForTarget(const WatchTarget& target)
     }
 
     const bool isBtrfs = deviceIsBtrfs(target.fsType);
+    const quint64 watcherId = nextWatcherId_++;
 
     auto* watcher = new FanotifyWatcher(
         target.deviceId,
@@ -1472,70 +1792,41 @@ void LiveUpdateManager::startWatcherForTarget(const WatchTarget& target)
             });
 
     connect(watcher, &FanotifyWatcher::eventsReady,
-            this, [this, watchedFsNamespace = target.fsNamespace, fsType = target.fsType, isBtrfs](
+            this, [this, watcherId, watchedFsNamespace = target.fsNamespace, fsType = target.fsType, isBtrfs](
                 const QString& deviceId,
                 const QString& mountPoint,
                 std::vector<LiveUpdateEvent> events
             ) {
+                if (!keyByWatcherId_.contains(watcherId) || !resolverWorker_) {
+                    return;
+                }
+
 #ifdef KERYTHING_ENABLE_LOGGING
                 logEventBatch(deviceId, mountPoint, fsType, events);
 #endif
 
-                FanotifyHandleResolver resolver(mountPoint);
-                std::vector<LiveUpdateOperation> operations;
-                operations.reserve(events.size());
-
-                for (const LiveUpdateEvent& event : events) {
-                    operations.push_back(operationFromEvent(
-                        resolver,
-                        event,
-                        isBtrfs,
-                        watchedFsNamespace
-                    ));
-                }
-
-                operations = coalesceOperations(operations);
-
-                for (const LiveUpdateOperation& operation : operations) {
-#ifdef KERYTHING_ENABLE_LOGGING
-                    logOperation(operation);
-#endif
-
-                    if (operation.kind == LiveUpdateOperationKind::NeedsRescan) {
-                        Q_EMIT liveUpdateStatusChanged(
-                            deviceId,
-                            LiveUpdateStatus::StaleNeedsRescan,
-                            operation.reason.isEmpty()
-                                ? QStringLiteral("live update operation requires rescan")
-                                : operation.reason
+                QMetaObject::invokeMethod(
+                    resolverWorker_,
+                    [worker = resolverWorker_,
+                     watcherId,
+                     deviceId,
+                     mountPoint,
+                     fsType,
+                     isBtrfs,
+                     watchedFsNamespace,
+                     events = std::move(events)]() mutable {
+                        worker->resolveBatch(
+                            watcherId,
+                            std::move(deviceId),
+                            std::move(mountPoint),
+                            std::move(fsType),
+                            isBtrfs,
+                            watchedFsNamespace,
+                            std::move(events)
                         );
-
-                        Q_EMIT deviceNeedsRescan(
-                            deviceId,
-                            operation.reason.isEmpty()
-                                ? QStringLiteral("live update operation requires rescan")
-                                : operation.reason
-                        );
-                    }
-                }
-
-                if (!operations.empty()) {
-                    Q_EMIT operationsReady(
-                        deviceId,
-                        mountPoint,
-                        std::move(operations)
-                    );
-                }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-                Q_EMIT eventsReady(
-                    deviceId,
-                    mountPoint,
-                    std::move(events)
+                    },
+                    Qt::QueuedConnection
                 );
-#else
-                Q_UNUSED(events);
-#endif
             });
 
     if (!watcher->start()) {
@@ -1550,7 +1841,18 @@ void LiveUpdateManager::startWatcherForTarget(const WatchTarget& target)
         return;
     }
 
-    watchersByKey_.insert(target.key, watcher);
+    watchersByKey_.insert(target.key, ActiveWatcher{watcherId, watcher});
+    keyByWatcherId_.insert(watcherId, target.key);
+
+    if (resolverWorker_) {
+        QMetaObject::invokeMethod(
+            resolverWorker_,
+            [worker = resolverWorker_, watcherId, mountPoint = target.mountPoint]() {
+                worker->registerWatcher(watcherId, mountPoint);
+            },
+            Qt::QueuedConnection
+        );
+    }
 
     Q_EMIT liveUpdateStatusChanged(
         target.deviceId,
@@ -1560,12 +1862,53 @@ void LiveUpdateManager::startWatcherForTarget(const WatchTarget& target)
     );
 }
 
+void LiveUpdateManager::onBatchResolved(std::shared_ptr<ResolvedFanotifyBatch> batch)
+{
+    if (!batch || !keyByWatcherId_.contains(batch->watcherId)) {
+        return;
+    }
+
+    if (batch->needsRescan) {
+        Q_EMIT liveUpdateStatusChanged(
+            batch->deviceId,
+            LiveUpdateStatus::StaleNeedsRescan,
+            batch->needsRescanReason
+        );
+
+        Q_EMIT deviceNeedsRescan(
+            batch->deviceId,
+            batch->needsRescanReason
+        );
+    }
+
+    if (!batch->operations.empty()) {
+        Q_EMIT operationsReady(
+            batch->deviceId,
+            batch->mountPoint,
+            std::move(batch->operations)
+        );
+    }
+
+#ifdef KERYTHING_ENABLE_LOGGING
+    if (!batch->rawEvents.empty()) {
+        Q_EMIT eventsReady(
+            batch->deviceId,
+            batch->mountPoint,
+            std::move(batch->rawEvents)
+        );
+    }
+#endif
+}
+
 void LiveUpdateManager::removeWatcher(const QString& key)
 {
-    FanotifyWatcher* watcher = watchersByKey_.take(key);
+    const ActiveWatcher active = watchersByKey_.take(key);
+    FanotifyWatcher* watcher = active.watcher;
     if (!watcher) {
         return;
     }
+
+    keyByWatcherId_.remove(active.id);
 
     const QString deviceId = watcher->deviceId();
     const QString mountPoint = watcher->mountPoint();
@@ -1576,13 +1919,25 @@ void LiveUpdateManager::removeWatcher(const QString& key)
               << watcher->mountPoint().toStdString()
               << "\n";
 
+    watcher->disconnect(this);
+    watcher->stop();
+    watcher->deleteLater();
+
+    if (resolverWorker_) {
+        QMetaObject::invokeMethod(
+            resolverWorker_,
+            [worker = resolverWorker_, watcherId = active.id]() {
+                worker->unregisterWatcher(watcherId);
+            },
+            Qt::QueuedConnection
+        );
+    }
+
     Q_EMIT liveUpdateStatusChanged(
         deviceId,
         LiveUpdateStatus::NotWatching,
         QStringLiteral("fanotify watcher stopped")
     );
-
-    watcher->deleteLater();
 
     unmountInternalBtrfsMountIfUnused(mountPoint);
 }

@@ -3,11 +3,11 @@
 
 #include "FanotifyWatcher.h"
 
-#include <array>
 #include <cerrno>
 #include <cstring>
 #include <iostream>
 
+#include <QElapsedTimer>
 #include <QFile>
 
 #include <fcntl.h>
@@ -29,17 +29,17 @@ namespace {
 
     const char* boundedStringEnd(const char* begin, const char* end)
     {
-        for (const char* p = begin; p < end; ++p) {
-            if (*p == '\0') {
-                return p;
-            }
+        if (begin >= end) {
+            return nullptr;
         }
-
-        return nullptr;
+        return static_cast<const char*>(
+            std::memchr(begin, '\0', static_cast<std::size_t>(end - begin))
+        );
     }
 
     struct FanotifyNameInfo {
         QString infoType;
+        quint8 rawInfoType = 0;
         QByteArray fsid;
         QByteArray handle;
         qint32 handleType = 0;
@@ -133,6 +133,7 @@ namespace {
 
                 FanotifyNameInfo nameInfo;
                 nameInfo.infoType = infoTypeName;
+                nameInfo.rawInfoType = info->info_type;
                 nameInfo.fsid = bytesToByteArray(
                     &fid->fsid,
                     sizeof(fid->fsid)
@@ -184,7 +185,7 @@ FanotifyWatcher::FanotifyWatcher(
 
 FanotifyWatcher::~FanotifyWatcher()
 {
-    flushPendingEvents();
+    pendingEvents_.clear();
     closeFanotifyFd();
 }
 
@@ -194,14 +195,24 @@ bool FanotifyWatcher::start()
         return true;
     }
 
-    const unsigned int initFlags =
+    const unsigned int baseInitFlags =
         FAN_CLASS_NOTIF |
         FAN_CLOEXEC |
         FAN_NONBLOCK |
         FAN_REPORT_FID |
         FAN_REPORT_DFID_NAME;
 
-    fanotifyFd_ = ::fanotify_init(initFlags, O_RDONLY | O_LARGEFILE | O_CLOEXEC);
+    fanotifyFd_ = ::fanotify_init(
+        baseInitFlags | FAN_UNLIMITED_QUEUE,
+        O_RDONLY | O_LARGEFILE | O_CLOEXEC
+    );
+
+    if (fanotifyFd_ < 0 && errno == EPERM) {
+        fanotifyFd_ = ::fanotify_init(
+            baseInitFlags,
+            O_RDONLY | O_LARGEFILE | O_CLOEXEC
+        );
+    }
 
     if (fanotifyFd_ < 0) {
         const QString errorText = QStringLiteral("fanotify_init failed for %1: %2")
@@ -215,7 +226,7 @@ bool FanotifyWatcher::start()
     const QByteArray mountPointNative = QFile::encodeName(mountPoint_);
     const int mountFd = ::open(
         mountPointNative.constData(),
-        O_RDONLY | O_DIRECTORY | O_CLOEXEC
+        O_PATH | O_DIRECTORY | O_CLOEXEC
     );
 
     if (mountFd < 0) {
@@ -228,6 +239,9 @@ bool FanotifyWatcher::start()
         return false;
     }
 
+    // Omit FAN_DELETE_SELF and FAN_MOVE_SELF since directory-entry events
+    // (FAN_DELETE / FAN_MOVED_FROM / FAN_MOVED_TO) already carry path changes
+    // and self-events were unconditionally discarded.
     const uint64_t mask =
         FAN_CREATE |
         FAN_DELETE |
@@ -236,8 +250,6 @@ bool FanotifyWatcher::start()
         FAN_CLOSE_WRITE |
         FAN_MODIFY |
         FAN_ATTRIB |
-        FAN_DELETE_SELF |
-        FAN_MOVE_SELF |
         FAN_ONDIR;
 
     if (::fanotify_mark(
@@ -274,6 +286,8 @@ bool FanotifyWatcher::start()
 
     ::close(mountFd);
 
+    readBuffer_.resize(EventBufferSize);
+
     notifier_ = new QSocketNotifier(fanotifyFd_, QSocketNotifier::Read, this);
     connect(notifier_, &QSocketNotifier::activated,
             this, &FanotifyWatcher::onActivated);
@@ -285,6 +299,12 @@ bool FanotifyWatcher::start()
               << "\n";
 
     return true;
+}
+
+void FanotifyWatcher::stop()
+{
+    pendingEvents_.clear();
+    closeFanotifyFd();
 }
 
 bool FanotifyWatcher::isRunning() const noexcept
@@ -317,10 +337,21 @@ void FanotifyWatcher::onActivated()
 
 void FanotifyWatcher::drainEvents()
 {
-    std::array<char, EventBufferSize> buffer{};
+    if (readBuffer_.size() < EventBufferSize) {
+        readBuffer_.resize(EventBufferSize);
+    }
 
-    while (fanotifyFd_ >= 0) {
-        ssize_t bytesRead = ::read(fanotifyFd_, buffer.data(), buffer.size());
+    // Cap work per event-loop turn so heavy filesystem bursts cannot starve
+    // client IPC or other watchers.
+    static constexpr int MaxReadsPerTurn = 16;
+    static constexpr qint64 MaxTurnMs = 16;
+
+    QElapsedTimer turnTimer;
+    turnTimer.start();
+    int readsDone = 0;
+
+    while (fanotifyFd_ >= 0 && readsDone < MaxReadsPerTurn && turnTimer.elapsed() < MaxTurnMs) {
+        ssize_t bytesRead = ::read(fanotifyFd_, readBuffer_.data(), readBuffer_.size());
 
         if (bytesRead < 0) {
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -344,10 +375,15 @@ void FanotifyWatcher::drainEvents()
             return;
         }
 
-        const auto* metadata = reinterpret_cast<const fanotify_event_metadata*>(buffer.data());
+        ++readsDone;
+
+        const auto* metadata = reinterpret_cast<const fanotify_event_metadata*>(readBuffer_.data());
 
         while (FAN_EVENT_OK(metadata, bytesRead)) {
             captureEvent(metadata);
+            if (fanotifyFd_ < 0) {
+                return;
+            }
             metadata = FAN_EVENT_NEXT(metadata, bytesRead);
         }
     }
@@ -372,6 +408,9 @@ void FanotifyWatcher::captureEvent(const fanotify_event_metadata* metadata)
                   << mountPoint_.toStdString()
                   << "\n";
 
+        if (batchTimer_.isActive()) {
+            batchTimer_.stop();
+        }
         pendingEvents_.clear();
         Q_EMIT overflow(deviceId_);
 
@@ -391,6 +430,7 @@ void FanotifyWatcher::captureEvent(const fanotify_event_metadata* metadata)
     for (const FanotifyNameInfo& info : parsedInfo.nameInfos) {
         LiveUpdateEventInfo pendingInfo;
         pendingInfo.infoType = info.infoType;
+        pendingInfo.rawInfoType = info.rawInfoType;
         pendingInfo.fsid = info.fsid;
         pendingInfo.handle = info.handle;
         pendingInfo.handleType = info.handleType;
@@ -401,6 +441,10 @@ void FanotifyWatcher::captureEvent(const fanotify_event_metadata* metadata)
 
     pendingEvents_.push_back(std::move(pending));
 
+    if (metadata->fd >= 0) {
+        ::close(metadata->fd);
+    }
+
     if (pendingEvents_.size() >= MaxPendingEvents) {
         flushPendingEvents();
         return;
@@ -408,10 +452,6 @@ void FanotifyWatcher::captureEvent(const fanotify_event_metadata* metadata)
 
     if (!batchTimer_.isActive()) {
         batchTimer_.start();
-    }
-
-    if (metadata->fd >= 0) {
-        ::close(metadata->fd);
     }
 }
 

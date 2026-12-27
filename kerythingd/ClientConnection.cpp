@@ -13,9 +13,14 @@
 #include <QDataStream>
 #include <QMetaObject>
 
-ClientConnection::ClientConnection(QLocalSocket* socket, QObject* parent)
+ClientConnection::ClientConnection(
+    QLocalSocket* socket,
+    KnownDeviceLookupFn deviceLookup,
+    QObject* parent
+)
     : QObject(parent),
       socket_(socket),
+      deviceLookup_(std::move(deviceLookup)),
       backpressure_(std::make_shared<ScanBackpressure>())
 {
     Q_ASSERT(socket_);
@@ -266,7 +271,9 @@ void ClientConnection::handleScanDevice(quint32 requestId, const QByteArray& pay
         return;
     }
 
-    const std::optional<BlockDevice> device = BlockDeviceHelper::findKnownDeviceById(deviceId);
+    const std::optional<BlockDevice> device = deviceLookup_
+        ? deviceLookup_(deviceId)
+        : BlockDeviceHelper::findKnownDeviceById(deviceId);
     if (!device) {
         sendError(
             requestId,

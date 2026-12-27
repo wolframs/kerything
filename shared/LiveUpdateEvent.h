@@ -13,6 +13,9 @@
 
 struct LiveUpdateEventInfo {
     QString infoType;
+    // Raw kernel FAN_EVENT_INFO_TYPE_* code (0 when deserialized from wire);
+    // avoids QString comparisons inside the daemon hot path.
+    quint8 rawInfoType = 0;
 
     // Stored as raw binary bytes internally. Convert to hex only for logging or
     // display/debug text.

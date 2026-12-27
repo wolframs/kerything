@@ -6,13 +6,17 @@
 
 #include <QHash>
 #include <QObject>
-#include <QString>
 #include <QSet>
+#include <QString>
+#include <QThread>
 
+#include <memory>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include "BlockDevice.h"
+#include "FanotifyHandleResolver.h"
 #include "FanotifyWatcher.h"
 #include "LiveUpdateEvent.h"
 
@@ -22,11 +26,51 @@ struct LiveUpdateStatusSnapshot {
     QString reason;
 };
 
+struct ResolvedFanotifyBatch {
+    quint64 watcherId = 0;
+    QString deviceId;
+    QString mountPoint;
+    std::vector<LiveUpdateOperation> operations;
+    bool needsRescan = false;
+    QString needsRescanReason;
+#ifdef KERYTHING_ENABLE_LOGGING
+    std::vector<LiveUpdateEvent> rawEvents;
+#endif
+};
+
+class FanotifyResolveWorker final : public QObject {
+    Q_OBJECT
+
+public:
+    explicit FanotifyResolveWorker(QObject* parent = nullptr);
+    ~FanotifyResolveWorker() override;
+
+public Q_SLOTS:
+    void registerWatcher(quint64 watcherId, const QString& mountPoint);
+    void unregisterWatcher(quint64 watcherId);
+    void resolveBatch(
+        quint64 watcherId,
+        QString deviceId,
+        QString mountPoint,
+        QString fsType,
+        bool isBtrfs,
+        quint64 watchedFsNamespace,
+        std::vector<LiveUpdateEvent> events
+    );
+
+Q_SIGNALS:
+    void batchResolved(std::shared_ptr<ResolvedFanotifyBatch> batch);
+
+private:
+    std::unordered_map<quint64, std::unique_ptr<FanotifyHandleResolver>> resolversByWatcherId_;
+};
+
 class LiveUpdateManager final : public QObject {
     Q_OBJECT
 
 public:
     explicit LiveUpdateManager(QObject* parent = nullptr);
+    ~LiveUpdateManager() override;
 
     void setKnownDevices(const std::vector<BlockDevice>& devices);
     void stopAll();
@@ -38,6 +82,9 @@ Q_SIGNALS:
     void eventsReady(QString deviceId, QString mountPoint, std::vector<LiveUpdateEvent> events);
     void operationsReady(QString deviceId, QString mountPoint, std::vector<LiveUpdateOperation> operations);
 
+private Q_SLOTS:
+    void onBatchResolved(std::shared_ptr<ResolvedFanotifyBatch> batch);
+
 private:
     struct WatchTarget {
         QString key;
@@ -45,6 +92,11 @@ private:
         QString mountPoint;
         QString fsType;
         quint64 fsNamespace = 0;
+    };
+
+    struct ActiveWatcher {
+        quint64 id = 0;
+        FanotifyWatcher* watcher = nullptr;
     };
 
     static QString watchKeyForDevice(const BlockDevice& device);
@@ -58,7 +110,7 @@ private:
     static QString sanitizedMountDirectoryName(QString value);
     static bool isMountPoint(const QString& path);
     static bool setDirectoryOwnerOnlyPermissions(const QString& path);
-    static bool ensureInternalBtrfsMountRoot();
+    bool ensureInternalBtrfsMountRoot();
     void cleanupStaleInternalBtrfsMounts();
     void unmountInternalBtrfsMountIfUnused(const QString& mountPoint);
 
@@ -72,8 +124,13 @@ private:
         const std::vector<LiveUpdateEvent>& events
     );
 
-    QHash<QString, FanotifyWatcher*> watchersByKey_;
+    QThread resolverThread_;
+    FanotifyResolveWorker* resolverWorker_ = nullptr;
+    quint64 nextWatcherId_ = 1;
+    QHash<QString, ActiveWatcher> watchersByKey_;
+    QHash<quint64, QString> keyByWatcherId_;
     QSet<QString> internalBtrfsMountPoints_;
+    bool internalBtrfsMountRootPrepared_ = false;
 };
 
 #endif // KERYTHINGD_LIVEUPDATEMANAGER_H

@@ -1,43 +1,145 @@
 #include "BlockDeviceHelper.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <QHash>
 #include <QStringList>
 #include <sstream>
+#include <unordered_map>
 #include <vector>
 
 #include <blkid/blkid.h>
+#include <libudev.h>
+#include <sys/stat.h>
 
-/**
- * Retrieves a specific value from the block device metadata for a given device node.
- *
- * @param devNode The device node path as a string (e.g., "/dev/sda1").
- * @param key The metadata key to retrieve (e.g., "TYPE", "UUID", "LABEL").
- * @return An optional QString containing the value associated with the given key if found,
- *         or an empty std::optional if the key cannot be retrieved or the probe fails.
- */
-static std::optional<QString> blkidValueForDev(const std::string& devNode, const char* key) {
+namespace {
+struct DeviceFsMetadata {
+    QString fsType;
+    QString uuid;
+    QString label;
+};
+
+int hexDigitValue(char ch) noexcept
+{
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
+    if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
+    return -1;
+}
+
+// Decodes systemd-udev's \xHH encoded strings (ID_FS_LABEL_ENC).
+QString decodeUdevEncodedString(const char* input)
+{
+    if (!input) {
+        return {};
+    }
+
+    QByteArray decoded;
+    for (const char* p = input; *p != '\0'; ++p) {
+        if (p[0] == '\\' && p[1] == 'x' && p[2] != '\0' && p[3] != '\0') {
+            const int hi = hexDigitValue(p[2]);
+            const int lo = hexDigitValue(p[3]);
+            if (hi >= 0 && lo >= 0) {
+                decoded.append(static_cast<char>((hi << 4) | lo));
+                p += 3;
+                continue;
+            }
+        }
+        decoded.append(*p);
+    }
+
+    return QString::fromUtf8(decoded);
+}
+
+std::optional<DeviceFsMetadata> metadataFromUdev(udev* udevCtx, const std::string& devNode)
+{
+    if (!udevCtx) {
+        return std::nullopt;
+    }
+
+    struct stat st {};
+    if (::stat(devNode.c_str(), &st) != 0 || !S_ISBLK(st.st_mode)) {
+        return std::nullopt;
+    }
+
+    std::unique_ptr<udev_device, decltype(&udev_device_unref)> dev(
+        udev_device_new_from_devnum(udevCtx, 'b', st.st_rdev),
+        &udev_device_unref
+    );
+    if (!dev) {
+        return std::nullopt;
+    }
+
+    const char* fsTypeRaw = udev_device_get_property_value(dev.get(), "ID_FS_TYPE");
+    if (!fsTypeRaw) {
+        return std::nullopt;
+    }
+
+    const QString fsType = QString::fromUtf8(fsTypeRaw).trimmed().toLower();
+    if (fsType.isEmpty()) {
+        return std::nullopt;
+    }
+
+    DeviceFsMetadata meta;
+    meta.fsType = fsType;
+
+    if (const char* uuidRaw = udev_device_get_property_value(dev.get(), "ID_FS_UUID")) {
+        meta.uuid = QString::fromUtf8(uuidRaw).trimmed().toLower();
+    }
+
+    if (const char* labelEnc = udev_device_get_property_value(dev.get(), "ID_FS_LABEL_ENC")) {
+        meta.label = decodeUdevEncodedString(labelEnc);
+    } else if (const char* labelRaw = udev_device_get_property_value(dev.get(), "ID_FS_LABEL")) {
+        meta.label = QString::fromUtf8(labelRaw);
+    }
+
+    return meta;
+}
+
+// Single-probe blkid fallback reading TYPE, UUID, and LABEL in one disk read.
+std::optional<DeviceFsMetadata> probeDeviceWithBlkid(const std::string& devNode)
+{
     blkid_probe pr = blkid_new_probe_from_filename(devNode.c_str());
-    if (!pr) return std::nullopt;
+    if (!pr) {
+        return std::nullopt;
+    }
 
     blkid_probe_enable_superblocks(pr, 1);
-    blkid_probe_set_superblocks_flags(pr, BLKID_SUBLKS_TYPE | BLKID_SUBLKS_UUID | BLKID_SUBLKS_LABEL);
+    blkid_probe_set_superblocks_flags(
+        pr,
+        BLKID_SUBLKS_TYPE | BLKID_SUBLKS_UUID | BLKID_SUBLKS_LABEL
+    );
 
     const int rc = blkid_do_safeprobe(pr);
+    std::optional<DeviceFsMetadata> out;
 
-    const char* data = nullptr;
-    size_t len = 0;
+    auto lookup = [&](const char* key) -> QString {
+        const char* data = nullptr;
+        size_t len = 0;
+        if (blkid_probe_lookup_value(pr, key, &data, &len) == 0 && data && len > 1) {
+            return QString::fromUtf8(data, static_cast<int>(len) - 1);
+        }
+        return {};
+    };
 
-    std::optional<QString> out;
-    if (rc == 0 && blkid_probe_lookup_value(pr, key, &data, &len) == 0 && data && len > 1) {
-        out = QString::fromUtf8(data, static_cast<int>(len) - 1);
+    if (rc == 0) {
+        const QString fsType = lookup("TYPE").trimmed().toLower();
+        if (!fsType.isEmpty()) {
+            DeviceFsMetadata meta;
+            meta.fsType = fsType;
+            meta.uuid = lookup("UUID").trimmed().toLower();
+            meta.label = lookup("LABEL");
+            out = std::move(meta);
+        }
     }
 
     blkid_free_probe(pr);
     return out;
 }
+} // namespace
 
 static std::optional<std::string> mountOptionValue(
     std::string_view options,
@@ -301,8 +403,39 @@ std::vector<BlockDevice> BlockDeviceHelper::listKnownDevices()
 {
     namespace fs = std::filesystem;
 
-    // Read mountinfo once, then match by resolved /dev node path
+    // Read mountinfo once and pre-canonicalize /dev/* mount sources in O(mounts)
+    // instead of calling fs::canonical() O(devices * mounts) times.
     const auto mountInfo = readMountInfo();
+    std::unordered_map<std::string, std::string> canonicalSourceCache;
+    std::unordered_map<std::string, std::vector<const MountInfoEntry*>> mountsByDevNode;
+    canonicalSourceCache.reserve(mountInfo.size());
+    mountsByDevNode.reserve(mountInfo.size());
+
+    for (const auto& mi : mountInfo) {
+        if (mi.mountSource.rfind("/dev/", 0) != 0) {
+            continue;
+        }
+        if (mi.mountPoint == "/run/kerythingd" ||
+            mi.mountPoint.rfind("/run/kerythingd/", 0) == 0) {
+            continue;
+        }
+
+        auto cacheIt = canonicalSourceCache.find(mi.mountSource);
+        if (cacheIt == canonicalSourceCache.end()) {
+            std::error_code ec;
+            const fs::path srcResolved = fs::canonical(mi.mountSource, ec);
+            cacheIt = canonicalSourceCache.emplace(
+                mi.mountSource,
+                ec ? std::string{} : srcResolved.string()
+            ).first;
+        }
+
+        if (!cacheIt->second.empty()) {
+            mountsByDevNode[cacheIt->second].push_back(&mi);
+        }
+    }
+
+    std::unique_ptr<udev, decltype(&udev_unref)> udevCtx(udev_new(), &udev_unref);
 
     struct Candidate {
         QString deviceId;     // what we expose on D-Bus
@@ -383,104 +516,47 @@ std::vector<BlockDevice> BlockDeviceHelper::listKnownDevices()
         const Candidate& cand = kv.second;
         const std::string& devNode = cand.devNode;
 
-        const auto fsTypeOpt = blkidValueForDev(devNode, "TYPE");
-        if (!fsTypeOpt) {
+        std::optional<DeviceFsMetadata> meta = metadataFromUdev(udevCtx.get(), devNode);
+        if (!meta) {
+            meta = probeDeviceWithBlkid(devNode);
+        }
+        if (!meta || meta->fsType.isEmpty()) {
             continue;
         }
 
-        QString fsType = fsTypeOpt->toLower();
-
-        /*
-         * Do not restrict the device list to only filesystems with specialized
-         * raw scanners. EXT4 and NTFS still use their optimized engines, while
-         * other mounted block-device filesystems can be indexed through the
-         * generic mounted scanner.
-         *
-         * Pseudo filesystems such as procfs/sysfs/devtmpfs normally do not show
-         * up here because we enumerate real /dev/disk/by-* block devices and
-         * require blkid filesystem metadata.
-         */
-        if (fsType.isEmpty()) {
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cout << "Skipping block device with empty filesystem type devNode="
-                      << devNode
-                      << "\n";
-#endif
-            continue;
-        }
-
-        const auto probedUuid = blkidValueForDev(devNode, "UUID");
-        const auto label = blkidValueForDev(devNode, "LABEL");
+        const QString& fsType = meta->fsType;
 
         QStringList mountPoints;
         QHash<QString, QString> mountFsTypeByMountPoint;
         std::vector<BlockDeviceMountInfo> mountInfos;
 
-        for (const auto& mi : mountInfo) {
-            /*
-             * Ignore bind mounts of subdirectories. systemd service hardening
-             * options such as ProtectSystem= and ProtectHome= create private
-             * bind mounts like /usr, /etc, /home and /root backed by the same
-             * block device as /. Treating those as device mount points causes
-             * every indexed result to appear once per bind mount.
-             *
-             * For ordinary full filesystem mounts, the mountinfo "root" field
-             * is "/".
-             *
-             * Btrfs subvolumes are different: mountinfo stores the mounted
-             * subvolume path in the "root" field, for example "/@", "/@home",
-             * or "/@/var/lib/portables". Those are real Btrfs mount points only
-             * when the mountinfo root matches the Btrfs subvol= option.
-             *
-             * Example of a real mounted Btrfs subvolume:
-             *   root=/@home
-             *   subvol=/@home
-             *   mountPoint=/home
-             *
-             * Example of a bind mount inside an already mounted Btrfs subvolume:
-             *   root=/@/usr
-             *   subvol=/@
-             *   mountPoint=/usr
-             *
-             * The second case must be ignored here, otherwise every record in the
-             * @ subvolume can be expanded through /, /usr, /etc, /boot, etc.
-             */
-            const QString mountedFsType = QString::fromStdString(mi.fsType).toLower();
-            const QString mountRoot = QString::fromStdString(mi.root);
-            const QString subvolPath = parseStringMountOption(mi.superOptions, "subvol");
+        const auto mountsIt = mountsByDevNode.find(devNode);
+        if (mountsIt != mountsByDevNode.end()) {
+            for (const MountInfoEntry* miPtr : mountsIt->second) {
+                const MountInfoEntry& mi = *miPtr;
+                /*
+                 * Ignore bind mounts of subdirectories (see comment below for Btrfs subvolumes).
+                 */
+                const QString mountedFsType = QString::fromStdString(mi.fsType).toLower();
+                const QString mountRoot = QString::fromStdString(mi.root);
+                const QString subvolPath = parseStringMountOption(mi.superOptions, "subvol");
 
-            const bool isBtrfsMount =
-                fsType == QStringLiteral("btrfs") &&
-                mountedFsType == QStringLiteral("btrfs");
+                const bool isBtrfsMount =
+                    fsType == QStringLiteral("btrfs") &&
+                    mountedFsType == QStringLiteral("btrfs");
 
-            const bool isBtrfsSubvolumeRootMount =
-                isBtrfsMount &&
-                (
-                    mountRoot == QStringLiteral("/") ||
-                    (!subvolPath.isEmpty() && mountRoot == subvolPath)
-                );
+                const bool isBtrfsSubvolumeRootMount =
+                    isBtrfsMount &&
+                    (
+                        mountRoot == QStringLiteral("/") ||
+                        (!subvolPath.isEmpty() && mountRoot == subvolPath)
+                    );
 
-            if (mi.root != "/" && !isBtrfsSubvolumeRootMount) {
-                continue;
-            }
-
-            if (mi.mountSource.rfind("/dev/", 0) != 0) {
-                continue;
-            }
-
-            std::error_code ec;
-            const fs::path srcResolved = fs::canonical(mi.mountSource, ec);
-            if (ec) {
-                continue;
-            }
-
-            if (srcResolved.string() == devNode) {
-                const QString mountPoint = QString::fromStdString(mi.mountPoint);
-
-                if (mountPoint == QStringLiteral("/run/kerythingd") ||
-                    mountPoint.startsWith(QStringLiteral("/run/kerythingd/"))) {
+                if (mi.root != "/" && !isBtrfsSubvolumeRootMount) {
                     continue;
                 }
+
+                const QString mountPoint = QString::fromStdString(mi.mountPoint);
 
                 mountPoints << mountPoint;
                 mountFsTypeByMountPoint.insert(
@@ -533,9 +609,9 @@ std::vector<BlockDevice> BlockDeviceHelper::listKnownDevices()
         dev.devNode = QString::fromStdString(devNode);
         dev.fsType = fsType;
         dev.mountedFsType = mountFsTypeByMountPoint.value(primaryMountPoint);
-        dev.uuid = probedUuid ? probedUuid->toLower() : cand.uuid.toLower();
+        dev.uuid = !meta->uuid.isEmpty() ? meta->uuid : cand.uuid.toLower();
         dev.partuuid = cand.partuuid.toLower();
-        dev.label = label.value_or(QString());
+        dev.label = meta->label;
         dev.diskModel = diskModelForDevNode(devNode);
         dev.mounted = !mountPoints.isEmpty();
         dev.mountPoints = mountPoints;

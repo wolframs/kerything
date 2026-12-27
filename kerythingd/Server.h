@@ -35,6 +35,7 @@ private:
     void startIdleShutdownTimerIfIdle();
     void stopIdleShutdownTimer();
     void addClientConnection(QLocalSocket* socket);
+    [[nodiscard]] std::optional<BlockDevice> findKnownDeviceById(const QString& deviceId);
 
 private Q_SLOTS:
     void onNewConnection();

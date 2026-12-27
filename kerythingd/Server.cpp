@@ -331,11 +331,46 @@ bool Server::blockDeviceListsEqual(
     return true;
 }
 
+std::optional<BlockDevice> Server::findKnownDeviceById(const QString& deviceId)
+{
+    if (deviceId.isEmpty()) {
+        return std::nullopt;
+    }
+
+    // Flush any pending debounced device/mount refresh before serving from cache.
+    if (knownDevicesRefreshTimer_.isActive()) {
+        knownDevicesRefreshTimer_.stop();
+        refreshKnownDevices();
+    }
+
+    for (const BlockDevice& device : lastKnownDevices_) {
+        if (device.deviceId == deviceId) {
+            return device;
+        }
+    }
+
+    // Cache miss: refresh once in case a device appeared just before udev arrived.
+    refreshKnownDevices();
+    for (const BlockDevice& device : lastKnownDevices_) {
+        if (device.deviceId == deviceId) {
+            return device;
+        }
+    }
+
+    return std::nullopt;
+}
+
 void Server::addClientConnection(QLocalSocket* socket)
 {
     std::cout << "Client connected\n";
 
-    auto* connection = new ClientConnection(socket, this);
+    auto* connection = new ClientConnection(
+        socket,
+        [this](const QString& deviceId) {
+            return findKnownDeviceById(deviceId);
+        },
+        this
+    );
     connect(connection, &ClientConnection::disconnected,
             this, &Server::onClientDisconnected);
 

@@ -41,10 +41,23 @@ FanotifyHandleResolver::FanotifyHandleResolver(QString mountPoint)
 
 FanotifyHandleResolver::~FanotifyHandleResolver()
 {
+    clearBatchCache();
+
     if (mountFd_ >= 0) {
         ::close(mountFd_);
         mountFd_ = -1;
     }
+}
+
+void FanotifyHandleResolver::clearBatchCache() const
+{
+    for (auto it = parentCache_.begin(); it != parentCache_.end(); ++it) {
+        if (it->fd >= 0) {
+            ::close(it->fd);
+            it->fd = -1;
+        }
+    }
+    parentCache_.clear();
 }
 
 int FanotifyHandleResolver::openMountFd(QString* errorText) const
@@ -57,7 +70,7 @@ int FanotifyHandleResolver::openMountFd(QString* errorText) const
 
     mountFd_ = ::open(
         mountPointNative.constData(),
-        O_RDONLY | O_DIRECTORY | O_CLOEXEC
+        O_PATH | O_DIRECTORY | O_CLOEXEC
     );
 
     if (mountFd_ < 0 && errorText) {
@@ -81,23 +94,6 @@ int FanotifyHandleResolver::openHandle(
         return -1;
     }
 
-    const qsizetype allocationSize =
-        static_cast<qsizetype>(sizeof(struct file_handle)) + handleBytes.size();
-
-    auto storage = std::make_unique<unsigned char[]>(
-        static_cast<std::size_t>(allocationSize)
-    );
-
-    auto* handle = reinterpret_cast<struct file_handle*>(storage.get());
-    handle->handle_bytes = static_cast<unsigned int>(handleBytes.size());
-    handle->handle_type = static_cast<int>(handleType);
-
-    std::memcpy(
-        handle->f_handle,
-        handleBytes.constData(),
-        static_cast<std::size_t>(handleBytes.size())
-    );
-
     QString mountError;
     const int mountFd = openMountFd(&mountError);
     if (mountFd < 0) {
@@ -108,24 +104,97 @@ int FanotifyHandleResolver::openHandle(
         return -1;
     }
 
-    const int fd = ::open_by_handle_at(
+    // Stack-allocate for standard handles (<= MAX_HANDLE_SZ = 128 bytes) to
+    // avoid heap allocation on every fanotify syscall.
+    alignas(struct file_handle) unsigned char stackStorage[sizeof(struct file_handle) + MAX_HANDLE_SZ];
+    std::unique_ptr<unsigned char[]> heapStorage;
+    unsigned char* rawStorage = stackStorage;
+
+    const std::size_t handleSize = static_cast<std::size_t>(handleBytes.size());
+    if (handleSize > MAX_HANDLE_SZ) {
+        heapStorage = std::make_unique<unsigned char[]>(sizeof(struct file_handle) + handleSize);
+        rawStorage = heapStorage.get();
+    }
+
+    auto* handle = reinterpret_cast<struct file_handle*>(rawStorage);
+    handle->handle_bytes = static_cast<unsigned int>(handleSize);
+    handle->handle_type = static_cast<int>(handleType);
+
+    std::memcpy(handle->f_handle, handleBytes.constData(), handleSize);
+
+    // Use O_PATH | O_NOFOLLOW | O_CLOEXEC so opening a FIFO never deadlocks
+    // waiting for a writer, and symlinks are inspected directly instead of
+    // following their target.
+    int fd = ::open_by_handle_at(
         mountFd,
         handle,
-        O_RDONLY | O_CLOEXEC
+        O_PATH | O_NOFOLLOW | O_CLOEXEC
     );
 
-    if (fd < 0 && errorText) {
-        *errorText = QStringLiteral("open_by_handle_at failed for %1: %2")
-            .arg(mountPoint_, QString::fromLocal8Bit(std::strerror(errno)));
+    if (fd < 0) {
+        int openErrno = errno;
+        if ((openErrno == EMFILE || openErrno == ENFILE) && !parentCache_.isEmpty()) {
+            clearBatchCache();
+            fd = ::open_by_handle_at(mountFd, handle, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+            if (fd < 0) {
+                openErrno = errno;
+            }
+        }
 
-        if (errno == EOPNOTSUPP || errno == ESTALE || errno == EPERM) {
-            *errorText += QStringLiteral(
-                ". This filesystem may not provide stable file handles required for live updates."
-            );
+        if (fd < 0 && errorText) {
+            *errorText = QStringLiteral("open_by_handle_at failed for %1: %2")
+                .arg(mountPoint_, QString::fromLocal8Bit(std::strerror(openErrno)));
+
+            if (openErrno == EOPNOTSUPP || openErrno == ESTALE || openErrno == EPERM) {
+                *errorText += QStringLiteral(
+                    ". This filesystem may not provide stable file handles required for live updates."
+                );
+            }
         }
     }
 
     return fd;
+}
+
+const FanotifyHandleResolver::CachedParent* FanotifyHandleResolver::getOrOpenParent(
+    const QByteArray& parentHandleBytes,
+    qint32 parentHandleType,
+    QString* errorText) const
+{
+    const ParentCacheKey key{parentHandleType, parentHandleBytes};
+    const auto it = parentCache_.constFind(key);
+    if (it != parentCache_.constEnd()) {
+        return &it.value();
+    }
+
+    QString openErr;
+    const int parentFd = openHandle(parentHandleBytes, parentHandleType, &openErr);
+    if (parentFd < 0) {
+        if (errorText) {
+            *errorText = openErr;
+        }
+        return nullptr;
+    }
+
+    struct stat parentSt {};
+    if (::fstat(parentFd, &parentSt) != 0) {
+        if (errorText) {
+            *errorText = errnoText("fstat failed");
+        }
+        ::close(parentFd);
+        return nullptr;
+    }
+
+    static constexpr qsizetype MaxCachedParentsPerBatch = 64;
+    if (parentCache_.size() >= MaxCachedParentsPerBatch) {
+        clearBatchCache();
+    }
+
+    CachedParent entry;
+    entry.fd = parentFd;
+    entry.resolved = resolvedFromStat(parentSt);
+    const auto inserted = parentCache_.insert(key, std::move(entry));
+    return &inserted.value();
 }
 
 ResolvedFanotifyHandle FanotifyHandleResolver::resolveObjectHandle(
@@ -153,41 +222,67 @@ ResolvedFanotifyHandle FanotifyHandleResolver::resolveObjectHandle(
     return resolvedFromStat(st);
 }
 
-ResolvedFanotifyHandle FanotifyHandleResolver::resolveChildByParentHandleAndName(
+ResolvedFanotifyHandle FanotifyHandleResolver::resolveParentHandle(
     const QByteArray& parentHandleBytes,
-    qint32 parentHandleType,
-    const QString& name) const
+    qint32 parentHandleType) const
 {
-    if (name.isEmpty()) {
-        ResolvedFanotifyHandle resolved;
-        resolved.errorText = QStringLiteral("empty child name");
-        return resolved;
-    }
-
     QString errorText;
-    const int parentFd = openHandle(parentHandleBytes, parentHandleType, &errorText);
-
-    if (parentFd < 0) {
+    const CachedParent* cached = getOrOpenParent(parentHandleBytes, parentHandleType, &errorText);
+    if (!cached) {
         ResolvedFanotifyHandle resolved;
         resolved.errorText = errorText;
         return resolved;
     }
 
-    const QByteArray nameNative = QFile::encodeName(name);
+    return cached->resolved;
+}
 
-    struct stat st {};
-    if (::fstatat(
-            parentFd,
-            nameNative.constData(),
-            &st,
-            AT_SYMLINK_NOFOLLOW
-        ) != 0) {
-        ResolvedFanotifyHandle resolved;
-        resolved.errorText = errnoText("fstatat failed");
-        ::close(parentFd);
-        return resolved;
+ResolvedFanotifyParentAndChild FanotifyHandleResolver::resolveParentAndChildByParentHandleAndName(
+    const QByteArray& parentHandleBytes,
+    qint32 parentHandleType,
+    const QString& name) const
+{
+    ResolvedFanotifyParentAndChild result;
+
+    if (name.isEmpty()) {
+        result.child.errorText = QStringLiteral("empty child name");
+        return result;
     }
 
-    ::close(parentFd);
-    return resolvedFromStat(st);
+    QString parentError;
+    const CachedParent* cached = getOrOpenParent(parentHandleBytes, parentHandleType, &parentError);
+    if (!cached) {
+        result.parent.errorText = parentError;
+        result.child.errorText = parentError;
+        return result;
+    }
+
+    result.parent = cached->resolved;
+
+    const QByteArray nameNative = QFile::encodeName(name);
+    struct stat childSt {};
+    if (::fstatat(
+            cached->fd,
+            nameNative.constData(),
+            &childSt,
+            AT_SYMLINK_NOFOLLOW
+        ) != 0) {
+        result.child.errorText = errnoText("fstatat failed");
+        return result;
+    }
+
+    result.child = resolvedFromStat(childSt);
+    return result;
+}
+
+ResolvedFanotifyHandle FanotifyHandleResolver::resolveChildByParentHandleAndName(
+    const QByteArray& parentHandleBytes,
+    qint32 parentHandleType,
+    const QString& name) const
+{
+    return resolveParentAndChildByParentHandleAndName(
+        parentHandleBytes,
+        parentHandleType,
+        name
+    ).child;
 }
