@@ -120,7 +120,19 @@ namespace {
     }
 }
 
-bool PreviewPane::isImageFile(const QFileInfo& fileInfo)
+QMimeType PreviewPane::mimeTypeForFile(const QFileInfo& fileInfo, bool allowContentFallback)
+{
+    QMimeType mime = mimeDatabase().mimeTypeForFile(
+        fileInfo.fileName(),
+        QMimeDatabase::MatchExtension
+    );
+    if (allowContentFallback && mime.isDefault() && fileInfo.isFile()) {
+        mime = mimeDatabase().mimeTypeForFile(fileInfo);
+    }
+    return mime;
+}
+
+bool PreviewPane::isImageFile(const QFileInfo& fileInfo, bool allowContentFallback)
 {
     static const QSet<QString> imageExtensions = {
         QStringLiteral("jpg"), QStringLiteral("jpeg"), QStringLiteral("png"),
@@ -137,14 +149,11 @@ bool PreviewPane::isImageFile(const QFileInfo& fileInfo)
         return true;
     }
 
-    const QMimeType mime = mimeDatabase().mimeTypeForFile(
-        fileInfo.fileName(),
-        QMimeDatabase::MatchExtension
-    );
+    const QMimeType mime = mimeTypeForFile(fileInfo, allowContentFallback);
     return mime.name().startsWith(QStringLiteral("image/"));
 }
 
-bool PreviewPane::isVideoFile(const QFileInfo& fileInfo)
+bool PreviewPane::isVideoFile(const QFileInfo& fileInfo, bool allowContentFallback)
 {
     static const QSet<QString> videoExtensions = {
         QStringLiteral("mp4"), QStringLiteral("mkv"), QStringLiteral("avi"),
@@ -159,14 +168,11 @@ bool PreviewPane::isVideoFile(const QFileInfo& fileInfo)
         return true;
     }
 
-    const QMimeType mime = mimeDatabase().mimeTypeForFile(
-        fileInfo.fileName(),
-        QMimeDatabase::MatchExtension
-    );
+    const QMimeType mime = mimeTypeForFile(fileInfo, allowContentFallback);
     return mime.name().startsWith(QStringLiteral("video/"));
 }
 
-bool PreviewPane::isAudioFile(const QFileInfo& fileInfo)
+bool PreviewPane::isAudioFile(const QFileInfo& fileInfo, bool allowContentFallback)
 {
     static const QSet<QString> audioExtensions = {
         QStringLiteral("mp3"), QStringLiteral("m4a"), QStringLiteral("aac"),
@@ -181,10 +187,7 @@ bool PreviewPane::isAudioFile(const QFileInfo& fileInfo)
         return true;
     }
 
-    const QMimeType mime = mimeDatabase().mimeTypeForFile(
-        fileInfo.fileName(),
-        QMimeDatabase::MatchExtension
-    );
+    const QMimeType mime = mimeTypeForFile(fileInfo, allowContentFallback);
     return mime.name().startsWith(QStringLiteral("audio/"));
 }
 
@@ -359,7 +362,7 @@ void PreviewPane::previewUrl(
 
     // Fast in-memory cache hit
     if (PreviewCacheEntry* cached = memoryCache_.object(cacheKey)) {
-        const QString cachedMetadataText = isImage
+        const QString cachedMetadataText = (isImage || cached->dimensions.isValid())
             ? metadataHtmlWithDimensions(metaText, cached->dimensions)
             : metaText;
 
@@ -406,7 +409,9 @@ void PreviewPane::onDebounceTimeout()
                 if (!preview.isNull()) {
                     const QFileInfo localFileInfo(url.toLocalFile());
                     const bool sourceIsImage =
-                        localFileInfo.isFile() && isImageUrl(url, currentIndexedMetadata_);
+                        localFileInfo.isFile() &&
+                        (!currentIndexedMetadata_ || !currentIndexedMetadata_->isDirectory) &&
+                        isImageFile(localFileInfo, true);
                     if (!sourceIsImage) {
                         cachePreview(cacheKey, preview, false);
                         setPreviewContent(preview, meta, false);
@@ -482,17 +487,17 @@ void PreviewPane::generateFallbackOrIcon(const QUrl& url, const QString& meta, q
         return;
     }
 
-    if (isVideoFile(fileInfo)) {
+    if (isVideoFile(fileInfo, true)) {
         generateVideoThumbnail(url, meta, generation);
         return;
     }
 
-    if (isAudioFile(fileInfo)) {
+    if (isAudioFile(fileInfo, true)) {
         generateAudioThumbnail(url, meta, generation);
         return;
     }
 
-    if (isImageFile(fileInfo)) {
+    if (isImageFile(fileInfo, true)) {
         cancelImageLoad();
 
         const QString cacheKey = previewCacheKey(url, currentIndexedMetadata_);
@@ -762,10 +767,7 @@ void PreviewPane::showThemeIcon(const QUrl& url, const QString& meta, quint64 ge
             QIcon::fromTheme(QStringLiteral("folder"))
         );
     } else {
-        const QMimeType mimeType = mimeDatabase().mimeTypeForFile(
-            fileInfo.fileName(),
-            QMimeDatabase::MatchExtension
-        );
+        const QMimeType mimeType = mimeTypeForFile(fileInfo, true);
         icon = QIcon::fromTheme(mimeType.iconName());
         if (icon.isNull()) {
             icon = QIcon::fromTheme(mimeType.genericIconName());

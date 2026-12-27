@@ -14,8 +14,6 @@ public:
     bool tryTake(Protocol::MessageFrame& frame, Protocol::FrameParseStatus* statusOut = nullptr);
     void clear();
     [[nodiscard]] bool hasBufferedData() const noexcept;
-    [[nodiscard]] qsizetype bufferedBytes() const noexcept;
-    [[nodiscard]] bool hasProtocolError() const noexcept;
 
 private:
     void compact();
@@ -23,7 +21,6 @@ private:
 
     QByteArray buffer_;
     qsizetype readOffset_ = 0;
-    bool protocolError_ = false;
 };
 
 #endif //KERYTHING_SOCKETFRAMER_H

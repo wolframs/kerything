@@ -51,20 +51,10 @@ public:
     void sendScanCompleted(quint32 requestId, const QString& deviceId, const QString& devNode, const QString& fsType);
     void sendScanCancelled(quint32 requestId, const QString& deviceId);
     void sendKnownDevices(quint32 requestId, const std::vector<BlockDevice>& devices);
-    void sendLiveUpdateBatch(
-        const QString& deviceId,
-        const QString& mountPoint,
-        const std::vector<LiveUpdateEvent>& events
-    );
     void sendLiveUpdateStatusChanged(
         const QString& deviceId,
         LiveUpdateStatus status,
         const QString& reason
-    );
-    void sendLiveUpdateOperationBatch(
-        const QString& deviceId,
-        const QString& mountPoint,
-        const std::vector<LiveUpdateOperation>& operations
     );
     void sendError(quint32 requestId, const QString& errorText);
 

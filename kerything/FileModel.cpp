@@ -381,20 +381,11 @@ namespace {
     {
         static QMimeDatabase mimeDatabase;
         static QHash<QString, QIcon> iconNameCache;
-        static QHash<QString, QIcon> extensionIconCache;
+        static QHash<QString, QIcon> fileNameIconCache;
 
-        // Fast-path extension lookup: avoids QMimeDatabase glob matching on every cell paint.
-        const qsizetype lastDot = fileName.lastIndexOf(QLatin1Char('.'));
-        QString extKey;
-        if (lastDot > 0 && lastDot + 1 < fileName.size()) {
-            const qsizetype extLen = fileName.size() - lastDot - 1;
-            if (extLen <= 16) {
-                extKey = fileName.mid(lastDot + 1).toLower();
-                const auto extIt = extensionIconCache.constFind(extKey);
-                if (extIt != extensionIconCache.constEnd()) {
-                    return extIt.value();
-                }
-            }
+        const auto fileIt = fileNameIconCache.constFind(fileName);
+        if (fileIt != fileNameIconCache.constEnd()) {
+            return fileIt.value();
         }
 
         auto cachedThemeIcon = [](const QString& iconName) -> QIcon {
@@ -425,12 +416,10 @@ namespace {
             resolved = fallbackFileIcon();
         }
 
-        if (!extKey.isEmpty()) {
-            if (extensionIconCache.size() >= 1024) {
-                extensionIconCache.clear();
-            }
-            extensionIconCache.insert(extKey, resolved);
+        if (fileNameIconCache.size() >= 1024) {
+            fileNameIconCache.clear();
         }
+        fileNameIconCache.insert(fileName, resolved);
 
         return resolved;
     }
@@ -977,6 +966,7 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
                     return {};
                 }
 
+                // Using standard KDE/Freedesktop theme names for icons
                 // Check directory and symlink flags before converting UTF-8 name to QString.
                 if ((rec.flags & FileRecord_IsDir) != 0) {
                     return (rec.flags & FileRecord_IsSymlink) != 0
@@ -1033,6 +1023,9 @@ QVariant FileModel::data(const QModelIndex &index, int role) const {
                     if ((rec.flags & FileRecord_IsDir) != 0) {
                         return QStringLiteral("<DIR>");
                     }
+
+                    // Format as bytes/KB/MB etc, with 2 decimal places
+                    //return QLocale().formattedDataSize(rec.size, 2, QLocale::DataSizeTraditionalFormat);
 
                     // Formats the raw byte count with appropriate thousands separators
                     return displayLocale().toString(static_cast<qlonglong>(rec.size));

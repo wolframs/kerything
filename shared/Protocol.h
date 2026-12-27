@@ -403,17 +403,6 @@ inline FrameParseStatus tryParseFrameAt(
     return FrameParseStatus::Ok;
 }
 
-inline bool tryParseFrame(QByteArray& buffer, MessageFrame& frame)
-{
-    qsizetype offset = 0;
-    if (tryParseFrameAt(buffer, offset, frame) != FrameParseStatus::Ok) {
-        return false;
-    }
-
-    buffer.remove(0, offset);
-    return true;
-}
-
 inline QByteArray makeKnownDevicesPayload(const std::vector<BlockDevice>& devices)
 {
     QByteArray payload;

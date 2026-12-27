@@ -392,6 +392,18 @@ namespace {
         const QList<HighlightSpan>& originalSpans,
         qsizetype visiblePrefixLength
     ) {
+        /*
+         * elideHighlightedText() only right-elides, so the visible text is a prefix
+         * of originalText followed by U+2026. Highlight any full-text match that
+         * intersects that visible prefix. This preserves partial highlighting for
+         * cases like:
+         *
+         *   original: SettingsHandlers_AppControl.dll
+         *   query:    AppControl
+         *   elided:   SettingsHandlers_AppC…
+         *
+         * where "AppC" should still be highlighted.
+         */
         if (visiblePrefixLength <= 0 || originalSpans.isEmpty()) {
             return {};
         }

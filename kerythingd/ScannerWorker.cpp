@@ -15,7 +15,7 @@ ScannerWorker::ScannerWorker(
     QObject* parent
 )
     : QObject(parent),
-      backpressure_(std::move(backpressure))
+      backpressure_(backpressure ? std::move(backpressure) : std::make_shared<ScanBackpressure>())
 {
 }
 
@@ -37,7 +37,7 @@ bool ScannerWorker::emitChunkFrame(const std::shared_ptr<ScanJob>& jobRef, QByte
         return false;
     }
 
-    if (backpressure_) {
+    {
         std::unique_lock lock(backpressure_->mutex);
         backpressure_->cv.wait(lock, [&]() {
             if (backpressure_->closed.load(std::memory_order_acquire) ||
@@ -59,7 +59,7 @@ bool ScannerWorker::emitChunkFrame(const std::shared_ptr<ScanJob>& jobRef, QByte
     Q_EMIT scanChunkFrameReady(jobRef->requestId, frame);
 
     return !jobRef->cancelled.load(std::memory_order_acquire) &&
-           (!backpressure_ || !backpressure_->closed.load(std::memory_order_acquire));
+           !backpressure_->closed.load(std::memory_order_acquire);
 }
 
 void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
@@ -71,7 +71,7 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
     errorEmitted_.store(false, std::memory_order_release);
 
     if (job->cancelled.load(std::memory_order_acquire) ||
-        (backpressure_ && backpressure_->closed.load(std::memory_order_acquire))) {
+        backpressure_->closed.load(std::memory_order_acquire)) {
         Q_EMIT scanCancelled(job->requestId, job->deviceId);
         return;
     }
@@ -91,6 +91,12 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
         jobRef->primaryMountPoint
     );
 
+    // Wrap the Qt signal emission in a small throttler so fast scans do not
+    // flood the UI with progress updates.
+    //
+    // The helper keeps the timing policy separate from the actual Qt signal.
+    // That makes the scan code easier to read and keeps the throttling logic
+    // reusable if we ever want to report progress somewhere else.
     auto progressReporter = ThrottledProgressReporter{
         [this, requestId](Protocol::ScanProgress progress) {
             Q_EMIT scanProgress(requestId, std::move(progress));
@@ -105,7 +111,7 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
         jobRef->mountPoints,
         [this, requestId, jobRef](const std::vector<FileRecord>& fileRecordChunk) -> bool {
             if (jobRef->cancelled.load(std::memory_order_relaxed) ||
-                (backpressure_ && backpressure_->closed.load(std::memory_order_relaxed))) {
+                backpressure_->closed.load(std::memory_order_relaxed)) {
                 return false;
             }
 
@@ -116,7 +122,7 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
         },
         [this, requestId, jobRef](const std::vector<FileRecordNamespace>& namespaceChunk) -> bool {
             if (jobRef->cancelled.load(std::memory_order_relaxed) ||
-                (backpressure_ && backpressure_->closed.load(std::memory_order_relaxed))) {
+                backpressure_->closed.load(std::memory_order_relaxed)) {
                 return false;
             }
 
@@ -127,7 +133,7 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
         },
         [this, requestId, jobRef](const std::vector<char>& stringPoolChunk) -> bool {
             if (jobRef->cancelled.load(std::memory_order_relaxed) ||
-                (backpressure_ && backpressure_->closed.load(std::memory_order_relaxed))) {
+                backpressure_->closed.load(std::memory_order_relaxed)) {
                 return false;
             }
 
@@ -138,23 +144,25 @@ void ScannerWorker::startScan(std::shared_ptr<ScanJob> job)
         },
         [this, requestId, jobRef](const QString& errorText) {
             if (jobRef->cancelled.load(std::memory_order_acquire) ||
-                (backpressure_ && backpressure_->closed.load(std::memory_order_acquire))) {
+                backpressure_->closed.load(std::memory_order_acquire)) {
                 return;
             }
             emitErrorOnce(requestId, errorText);
         },
         [this, jobRef]() -> bool {
             return jobRef->cancelled.load(std::memory_order_relaxed) ||
-                   (backpressure_ && backpressure_->closed.load(std::memory_order_relaxed));
+                   backpressure_->closed.load(std::memory_order_relaxed);
         },
         [&progressReporter](const Protocol::ScanProgress& progress) {
+            // Forward raw progress into the throttler.
+            // It will decide whether to emit now or skip this update.
             progressReporter(progress);
         }
     );
 
     if (!errorEmitted_.load(std::memory_order_acquire)) {
         if (jobRef->cancelled.load(std::memory_order_acquire) ||
-            (backpressure_ && backpressure_->closed.load(std::memory_order_acquire))) {
+            backpressure_->closed.load(std::memory_order_acquire)) {
             Q_EMIT scanCancelled(requestId, jobRef->deviceId);
         } else if (ok) {
             Q_EMIT scanCompleted(requestId, jobRef->deviceId, jobRef->devNode, jobRef->fsType);

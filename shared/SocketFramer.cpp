@@ -51,7 +51,6 @@ bool SocketFramer::tryTake(Protocol::MessageFrame& frame, Protocol::FrameParseSt
     }
 
     if (status != Protocol::FrameParseStatus::Incomplete) {
-        protocolError_ = true;
         buffer_.clear();
         readOffset_ = 0;
     }
@@ -63,22 +62,11 @@ void SocketFramer::clear()
 {
     QByteArray{}.swap(buffer_);
     readOffset_ = 0;
-    protocolError_ = false;
 }
 
 bool SocketFramer::hasBufferedData() const noexcept
 {
     return readOffset_ < buffer_.size();
-}
-
-qsizetype SocketFramer::bufferedBytes() const noexcept
-{
-    return buffer_.size() - readOffset_;
-}
-
-bool SocketFramer::hasProtocolError() const noexcept
-{
-    return protocolError_;
 }
 
 void SocketFramer::compact()

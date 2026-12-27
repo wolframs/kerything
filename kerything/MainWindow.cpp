@@ -648,8 +648,11 @@ MainWindow::MainWindow(
     installHoverRowHighlight(tableView_);
 
     // Full-row hover
+    // tableView->setItemDelegate(new HoverRowDelegate(this));
     tableView_->setMouseTracking(true);
     tableView_->viewport()->setMouseTracking(true);
+    // connect(tableView, &QAbstractItemView::entered, this, &MainWindow::onTableHovered);
+    // connect(tableView, &QAbstractItemView::viewportEntered, this, &MainWindow::onTableViewportHovered);
 
     // --- Drag and Drop Configuration ---
     // setDragEnabled(true) tells the view to start a drag if the user moves the
@@ -1426,13 +1429,13 @@ MainWindow::MainWindow(
 
     // Index Menu
     indexMenu_ = menuBar()->addMenu(QStringLiteral("Index"));
+    connect(indexMenu_, &QMenu::aboutToShow, this, &MainWindow::rebuildIndexMenu);
     indexMenu_->addAction(refreshIndexesAct);
     indexMenu_->addAction(refreshStaleIndexesAct_);
     refreshIndexMenu_ = indexMenu_->addMenu(
         QIcon::fromTheme(QStringLiteral("view-refresh")),
         QStringLiteral("Refresh Index")
     );
-    connect(refreshIndexMenu_, &QMenu::aboutToShow, this, &MainWindow::rebuildIndexMenu);
     indexMenu_->addAction(manageIndexesAct);
     indexMenu_->addSeparator();
     indexMenu_->addAction(autoRefreshLiveUpdatesAct_);
@@ -1492,16 +1495,9 @@ MainWindow::MainWindow(
 
         connect(controller_, &AppController::indexesChanged,
                 this, [this]() {
-                    if (refreshStaleIndexesAct_) {
-                        const bool hasStale = controller_ && controller_->hasStaleIndexes();
-                        refreshStaleIndexesAct_->setEnabled(hasStale);
-                        refreshStaleIndexesAct_->setToolTip(
-                            hasStale
-                                ? QStringLiteral("Refresh all stale indexes")
-                                : QStringLiteral("No stale indexes to refresh")
-                        );
-                    }
-                    if (refreshIndexMenu_ && refreshIndexMenu_->isVisible()) {
+                    updateRefreshStaleAction();
+                    if ((indexMenu_ && indexMenu_->isVisible()) ||
+                        (refreshIndexMenu_ && refreshIndexMenu_->isVisible())) {
                         rebuildIndexMenu();
                     }
                 });
@@ -2045,12 +2041,6 @@ void MainWindow::applyNewWindowState(const NewWindowState& state)
 
 int MainWindow::preferredLiveRefreshIntervalMs() const
 {
-    // Exposed windows behind other apps on Wayland/X11 do not need 1-2s full
-    // refreshes; throttle to 15s while unfocused and refresh immediately on focus.
-    if (!isActiveWindow()) {
-        return 15'000;
-    }
-
     const int rows = resultCount();
 
     if (rows >= 2'000'000) {
@@ -3168,18 +3158,25 @@ QString MainWindow::refreshIndexMenuText(const IndexSummary& summary)
         : text;
 }
 
+void MainWindow::updateRefreshStaleAction()
+{
+    if (!refreshStaleIndexesAct_) {
+        return;
+    }
+
+    const bool hasStale = controller_ && controller_->hasStaleIndexes();
+
+    refreshStaleIndexesAct_->setEnabled(hasStale);
+    refreshStaleIndexesAct_->setToolTip(
+        hasStale
+            ? QStringLiteral("Refresh all stale indexes")
+            : QStringLiteral("No stale indexes to refresh")
+    );
+}
+
 void MainWindow::rebuildIndexMenu()
 {
-    if (refreshStaleIndexesAct_) {
-        const bool hasStale = controller_ && controller_->hasStaleIndexes();
-
-        refreshStaleIndexesAct_->setEnabled(hasStale);
-        refreshStaleIndexesAct_->setToolTip(
-            hasStale
-                ? QStringLiteral("Refresh all stale indexes")
-                : QStringLiteral("No stale indexes to refresh")
-        );
-    }
+    updateRefreshStaleAction();
 
     if (!refreshIndexMenu_) {
         return;
@@ -3390,7 +3387,6 @@ std::vector<IndexController::RecordHandle> MainWindow::captureSelectedRecordHand
         return handles;
     }
 
-    static constexpr qsizetype MaxCapturedSelectionHandles = 50'000;
     const QItemSelection selection = tableView_->selectionModel()->selection();
     qsizetype totalRows = 0;
     for (const QItemSelectionRange& range : selection) {
@@ -3401,9 +3397,6 @@ std::vector<IndexController::RecordHandle> MainWindow::captureSelectedRecordHand
         const int bottom = std::min(model_->rowCount() - 1, range.bottom());
         if (top <= bottom) {
             totalRows += (bottom - top + 1);
-            if (totalRows > MaxCapturedSelectionHandles) {
-                return handles;
-            }
         }
     }
 
@@ -3967,8 +3960,10 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
 
 #ifdef KERYTHING_WITH_KF6
     // Cap per-file KDE service menu probing on huge selections and derive MIME
-    // types from indexed flags + extension instead of opening files on the GUI thread.
+    // types from indexed flags + extension, falling back to content probing only
+    // for small selections of regular files with unknown extensions.
     static constexpr qsizetype MaxKdeContextMenuItems = 256;
+    static constexpr qsizetype MaxContentProbeContextMenuItems = 16;
     KFileItemList kdeItems;
 
     if (model_ && mountedCount > 0 && mountedCount <= MaxKdeContextMenuItems) {
@@ -3990,9 +3985,20 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
                 }
 
                 const bool isDir = model_->isDirectoryRow(row);
-                const QString mimeName = isDir
-                    ? QStringLiteral("inode/directory")
-                    : mimeDb.mimeTypeForFile(url->toLocalFile(), QMimeDatabase::MatchExtension).name();
+                QString mimeName;
+                if (isDir) {
+                    mimeName = QStringLiteral("inode/directory");
+                } else {
+                    const QString localPath = url->toLocalFile();
+                    QMimeType mime = mimeDb.mimeTypeForFile(localPath, QMimeDatabase::MatchExtension);
+                    if (mime.isDefault() && mountedCount <= MaxContentProbeContextMenuItems) {
+                        const QFileInfo fileInfo(localPath);
+                        if (fileInfo.isFile()) {
+                            mime = mimeDb.mimeTypeForFile(localPath, QMimeDatabase::MatchDefault);
+                        }
+                    }
+                    mimeName = mime.name();
+                }
                 kdeItems.append(KFileItem(*url, mimeName, isDir ? S_IFDIR : S_IFREG));
             }
         }
@@ -4058,6 +4064,15 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
             QStringLiteral("KDE file actions unavailable for unmounted results")
         );
         kdeUnavailableAction->setEnabled(false);
+    } else if (mountedCount > MaxKdeContextMenuItems) {
+        menu.addSeparator();
+
+        auto* kdeLimitAction = menu.addAction(
+            QIcon::fromTheme(QStringLiteral("dialog-information")),
+            QStringLiteral("KDE file actions unavailable (more than %1 items selected)")
+                .arg(MaxKdeContextMenuItems)
+        );
+        kdeLimitAction->setEnabled(false);
     }
 #endif
 

@@ -1716,27 +1716,17 @@ void AppController::requestLiveMetadataRefreshAllWindows()
 
 int AppController::liveRefreshIntervalMs() const
 {
-    int activeIntervalMs = 0;
-    int backgroundIntervalMs = 0;
+    int intervalMs = 1000;
 
     for (const auto& window : windows_) {
         if (!window || window->shouldDeferLiveRefresh()) {
             continue;
         }
 
-        const int preferred = window->preferredLiveRefreshIntervalMs();
-        if (window->isActiveWindow()) {
-            activeIntervalMs = std::max(activeIntervalMs, preferred);
-        } else {
-            backgroundIntervalMs = std::max(backgroundIntervalMs, preferred);
-        }
+        intervalMs = std::max(intervalMs, window->preferredLiveRefreshIntervalMs());
     }
 
-    if (activeIntervalMs > 0) {
-        return activeIntervalMs;
-    }
-
-    return backgroundIntervalMs > 0 ? backgroundIntervalMs : 1000;
+    return intervalMs;
 }
 
 bool AppController::hasLiveRefreshEligibleWindow() const

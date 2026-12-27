@@ -242,6 +242,7 @@ private:
     void applySortColumnFromMenu(int column);
     void applySortOrderFromMenu(Qt::SortOrder order);
     void syncSortMenuActions();
+    void updateRefreshStaleAction();
     void rebuildIndexMenu();
     static QString refreshIndexMenuText(const IndexSummary& summary);
     void updateSelectionSummary();

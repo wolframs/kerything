@@ -174,7 +174,7 @@ void ClientConnection::onBytesWritten(qint64 bytes)
 {
     Q_UNUSED(bytes);
 
-    if (shuttingDown_ || !socket_ || !backpressure_) {
+    if (shuttingDown_ || !socket_) {
         return;
     }
 
@@ -239,22 +239,20 @@ void ClientConnection::onScanChunkFrameReady(quint32 requestId, const QByteArray
         sendRawFrame(frame);
     }
 
-    if (backpressure_) {
-        bool shouldNotify = false;
-        const qint64 pending = (!shuttingDown_ && socket_) ? socket_->bytesToWrite() : 0;
-        {
-            std::lock_guard lock(backpressure_->mutex);
-            backpressure_->queuedSignalBytes =
-                std::max<qint64>(0, backpressure_->queuedSignalBytes - frame.size());
-            backpressure_->socketBufferedBytes = pending;
-            shouldNotify =
-                backpressure_->closed.load(std::memory_order_relaxed) ||
-                (backpressure_->queuedSignalBytes + backpressure_->socketBufferedBytes) <=
-                    ScanBackpressure::LowWaterBytes;
-        }
-        if (shouldNotify) {
-            backpressure_->cv.notify_all();
-        }
+    bool shouldNotify = false;
+    const qint64 pending = (!shuttingDown_ && socket_) ? socket_->bytesToWrite() : 0;
+    {
+        std::lock_guard lock(backpressure_->mutex);
+        backpressure_->queuedSignalBytes =
+            std::max<qint64>(0, backpressure_->queuedSignalBytes - frame.size());
+        backpressure_->socketBufferedBytes = pending;
+        shouldNotify =
+            backpressure_->closed.load(std::memory_order_relaxed) ||
+            (backpressure_->queuedSignalBytes + backpressure_->socketBufferedBytes) <=
+                ScanBackpressure::LowWaterBytes;
+    }
+    if (shouldNotify) {
+        backpressure_->cv.notify_all();
     }
 }
 
@@ -341,16 +339,11 @@ void ClientConnection::handleCancelRequest(quint32 requestId)
         return;
     }
 
-    if (backpressure_) {
+    {
         std::lock_guard lock(backpressure_->mutex);
         it.value()->cancelled.store(true, std::memory_order_release);
-    } else {
-        it.value()->cancelled.store(true, std::memory_order_release);
     }
-
-    if (backpressure_) {
-        backpressure_->cv.notify_all();
-    }
+    backpressure_->cv.notify_all();
 
     Q_EMIT scanCancelRequested(this, requestId);
 }
@@ -491,18 +484,6 @@ void ClientConnection::sendKnownDevices(
     );
 }
 
-void ClientConnection::sendLiveUpdateBatch(
-    const QString& deviceId,
-    const QString& mountPoint,
-    const std::vector<LiveUpdateEvent>& events)
-{
-    sendFrame(
-        Protocol::MessageType::LiveUpdateBatch,
-        0,
-        Protocol::makeLiveUpdateBatchPayload(deviceId, mountPoint, events)
-    );
-}
-
 void ClientConnection::sendLiveUpdateStatusChanged(
     const QString& deviceId,
     LiveUpdateStatus status,
@@ -512,18 +493,6 @@ void ClientConnection::sendLiveUpdateStatusChanged(
         Protocol::MessageType::LiveUpdateStatusChanged,
         0,
         Protocol::makeLiveUpdateStatusChangedPayload(deviceId, status, reason)
-    );
-}
-
-void ClientConnection::sendLiveUpdateOperationBatch(
-    const QString& deviceId,
-    const QString& mountPoint,
-    const std::vector<LiveUpdateOperation>& operations)
-{
-    sendFrame(
-        Protocol::MessageType::LiveUpdateOperationBatch,
-        0,
-        Protocol::makeLiveUpdateOperationBatchPayload(deviceId, mountPoint, operations)
     );
 }
 
@@ -556,7 +525,7 @@ bool ClientConnection::sendRawFrame(const QByteArray& frame)
         return false;
     }
 
-    if (backpressure_) {
+    {
         const qint64 pending = socket_->bytesToWrite();
         std::lock_guard lock(backpressure_->mutex);
         backpressure_->socketBufferedBytes = pending;
@@ -598,7 +567,7 @@ void ClientConnection::handleWriteFailure(const QString& reason)
 
 void ClientConnection::cancelAllJobs(bool closeBackpressure)
 {
-    if (backpressure_) {
+    {
         std::lock_guard lock(backpressure_->mutex);
         if (closeBackpressure) {
             backpressure_->closed.store(true, std::memory_order_release);
@@ -608,17 +577,8 @@ void ClientConnection::cancelAllJobs(bool closeBackpressure)
                 job->cancelled.store(true, std::memory_order_release);
             }
         }
-    } else {
-        for (auto& job : activeJobs_) {
-            if (job) {
-                job->cancelled.store(true, std::memory_order_release);
-            }
-        }
     }
 
     activeJobs_.clear();
-
-    if (backpressure_) {
-        backpressure_->cv.notify_all();
-    }
+    backpressure_->cv.notify_all();
 }

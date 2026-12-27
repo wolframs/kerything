@@ -10,6 +10,7 @@
 #include <QFutureWatcher>
 #include <QLabel>
 #include <QMimeDatabase>
+#include <QMimeType>
 #include <QPixmap>
 #include <QPointer>
 #include <QProcess>
@@ -126,9 +127,10 @@ private:
         const QUrl& url,
         const std::optional<PreviewMetadata>& indexedMetadata = std::nullopt
     );
-    static bool isImageFile(const QFileInfo& fileInfo);
-    static bool isVideoFile(const QFileInfo& fileInfo);
-    static bool isAudioFile(const QFileInfo& fileInfo);
+    static QMimeType mimeTypeForFile(const QFileInfo& fileInfo, bool allowContentFallback = false);
+    static bool isImageFile(const QFileInfo& fileInfo, bool allowContentFallback = false);
+    static bool isVideoFile(const QFileInfo& fileInfo, bool allowContentFallback = false);
+    static bool isAudioFile(const QFileInfo& fileInfo, bool allowContentFallback = false);
 
     QLabel* titleLabel_ = nullptr;
     PreviewImageWidget* previewImageWidget_ = nullptr;
