@@ -2,6 +2,7 @@
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
 
 #include "GuiUtils.h"
+#include <cstdio>
 #include <ctime>
 
 namespace GuiUtils {
@@ -36,11 +37,22 @@ namespace GuiUtils {
             return "invalid-time";
         }
 
-        std::array<char, 20> buf{}; // "YYYY-MM-DD HH:MM:SS" + '\0' = 20
-        if (std::strftime(buf.data(), buf.size(), "%Y-%m-%d %H:%M:%S", &tm) == 0) {
+        std::array<char, 24> buf{}; // "YYYY-MM-DD HH:MM:SS" + '\0'
+        const int written = std::snprintf(
+            buf.data(),
+            buf.size(),
+            "%04d-%02d-%02d %02d:%02d:%02d",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        );
+        if (written <= 0 || written >= static_cast<int>(buf.size())) {
             return "format-error";
         }
-        return std::string{buf.data()};
+        return std::string(buf.data(), static_cast<std::size_t>(written));
     }
 
     std::string ntfsTimeToLocalStr(const uint64_t ntfsTime) {

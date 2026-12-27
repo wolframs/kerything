@@ -10,6 +10,7 @@
 #include <QString>
 #include <QStringList>
 #include <Qt>
+#include <optional>
 #include <vector>
 
 #include "BlockDevice.h"
@@ -132,10 +133,10 @@ private:
     static QString devicePreferenceKey(const QString& deviceId, const QString& key);
 
     [[nodiscard]] QStringList deviceIds() const;
-    void setDeviceIds(const QStringList& ids);
+    void setDeviceIds(const QStringList& ids, bool syncNow = true);
 
     [[nodiscard]] IndexedDevicePreference loadDevicePreference(const QString& deviceId) const;
-    void saveDevicePreference(const IndexedDevicePreference& preference);
+    void saveDevicePreference(const IndexedDevicePreference& preference, bool syncNow = true);
 
     // Filters
     static QString searchFilterKey(const QString& filterId, const QString& key);
@@ -144,6 +145,11 @@ private:
     void migrateDefaultSearchFilters();
 
     QSettings settings_;
+    mutable std::optional<bool> cachedAutoRefreshResults_;
+    mutable std::optional<std::vector<SearchFilterPreference>> cachedSearchFilters_;
+    mutable std::optional<SearchInteractionPreferences> cachedSearchInteraction_;
+    mutable std::optional<QStringList> cachedDeviceIds_;
+    mutable QHash<QString, IndexedDevicePreference> cachedDevicePreferences_;
 };
 
 #endif // KERYTHING_PREFERENCES_H

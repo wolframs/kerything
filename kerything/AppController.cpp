@@ -1431,7 +1431,6 @@ void AppController::showPreferencesDialog(PreferencesDialogPage initialPage)
     connect(dialog, &PreferencesDialog::searchFiltersApplied,
             this, [this]() {
                 Q_EMIT searchFiltersChanged();
-                requestRefreshAllWindows();
             });
 
     connect(dialog, &PreferencesDialog::autoRefreshResultsForLiveUpdatesApplied,
@@ -1674,17 +1673,27 @@ void AppController::requestLiveMetadataRefreshAllWindows()
 
 int AppController::liveRefreshIntervalMs() const
 {
-    int intervalMs = 1000;
+    int activeIntervalMs = 0;
+    int backgroundIntervalMs = 0;
 
     for (const auto& window : windows_) {
         if (!window || window->shouldDeferLiveRefresh()) {
             continue;
         }
 
-        intervalMs = std::max(intervalMs, window->preferredLiveRefreshIntervalMs());
+        const int preferred = window->preferredLiveRefreshIntervalMs();
+        if (window->isActiveWindow()) {
+            activeIntervalMs = std::max(activeIntervalMs, preferred);
+        } else {
+            backgroundIntervalMs = std::max(backgroundIntervalMs, preferred);
+        }
     }
 
-    return intervalMs;
+    if (activeIntervalMs > 0) {
+        return activeIntervalMs;
+    }
+
+    return backgroundIntervalMs > 0 ? backgroundIntervalMs : 1000;
 }
 
 bool AppController::hasLiveRefreshEligibleWindow() const
@@ -1776,7 +1785,6 @@ void AppController::addSearchFilter(const SearchFilterPreference& filter)
     }
 
     Q_EMIT searchFiltersChanged();
-    requestRefreshAllWindows();
 }
 
 bool AppController::autoRefreshResultsForLiveUpdates() const

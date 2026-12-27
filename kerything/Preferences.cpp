@@ -17,14 +17,18 @@ Preferences::Preferences()
 
 bool Preferences::autoRefreshResultsForLiveUpdates() const
 {
-    return settings_.value(
-        QStringLiteral("liveUpdates/autoRefreshResults"),
-        true
-    ).toBool();
+    if (!cachedAutoRefreshResults_) {
+        cachedAutoRefreshResults_ = settings_.value(
+            QStringLiteral("liveUpdates/autoRefreshResults"),
+            true
+        ).toBool();
+    }
+    return *cachedAutoRefreshResults_;
 }
 
 void Preferences::setAutoRefreshResultsForLiveUpdates(bool enabled)
 {
+    cachedAutoRefreshResults_ = enabled;
     settings_.setValue(QStringLiteral("liveUpdates/autoRefreshResults"), enabled);
     settings_.sync();
 }
@@ -449,12 +453,13 @@ void Preferences::updateKnownDevices(const std::vector<BlockDevice>& blockDevice
             preference.scanWhenUnmounted = false;
         }
 
-        saveDevicePreference(preference);
+        saveDevicePreference(preference, false);
     }
 
     ids.removeDuplicates();
     ids.sort();
-    setDeviceIds(ids);
+    setDeviceIds(ids, false);
+    settings_.sync();
 }
 
 void Preferences::markDeviceIndexed(const QString& deviceId)
@@ -509,17 +514,28 @@ QString Preferences::devicePreferenceKey(const QString& deviceId, const QString&
 
 QStringList Preferences::deviceIds() const
 {
-    return settings_.value(QStringLiteral("indexedDevices/deviceIds")).toStringList();
+    if (!cachedDeviceIds_) {
+        cachedDeviceIds_ = settings_.value(QStringLiteral("indexedDevices/deviceIds")).toStringList();
+    }
+    return *cachedDeviceIds_;
 }
 
-void Preferences::setDeviceIds(const QStringList& ids)
+void Preferences::setDeviceIds(const QStringList& ids, bool syncNow)
 {
+    cachedDeviceIds_ = ids;
     settings_.setValue(QStringLiteral("indexedDevices/deviceIds"), ids);
-    settings_.sync();
+    if (syncNow) {
+        settings_.sync();
+    }
 }
 
 IndexedDevicePreference Preferences::loadDevicePreference(const QString& deviceId) const
 {
+    const auto it = cachedDevicePreferences_.constFind(deviceId);
+    if (it != cachedDevicePreferences_.constEnd()) {
+        return it.value();
+    }
+
     IndexedDevicePreference preference;
     preference.deviceId = deviceId;
 
@@ -539,14 +555,17 @@ IndexedDevicePreference Preferences::loadDevicePreference(const QString& deviceI
     preference.lastSeenAt = settings_.value(devicePreferenceKey(deviceId, QStringLiteral("lastSeenAt"))).toDateTime();
     preference.lastIndexedAt = settings_.value(devicePreferenceKey(deviceId, QStringLiteral("lastIndexedAt"))).toDateTime();
 
+    cachedDevicePreferences_.insert(deviceId, preference);
     return preference;
 }
 
-void Preferences::saveDevicePreference(const IndexedDevicePreference& preference)
+void Preferences::saveDevicePreference(const IndexedDevicePreference& preference, bool syncNow)
 {
     if (preference.deviceId.isEmpty()) {
         return;
     }
+
+    cachedDevicePreferences_.insert(preference.deviceId, preference);
 
     settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("enabled")), preference.enabled);
     settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("displayName")), preference.displayName);
@@ -564,7 +583,9 @@ void Preferences::saveDevicePreference(const IndexedDevicePreference& preference
     settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastSeenAt")), preference.lastSeenAt);
     settings_.setValue(devicePreferenceKey(preference.deviceId, QStringLiteral("lastIndexedAt")), preference.lastIndexedAt);
 
-    settings_.sync();
+    if (syncNow) {
+        settings_.sync();
+    }
 }
 
 std::vector<SearchFilterPreference> Preferences::defaultSearchFilters()
@@ -694,6 +715,10 @@ void Preferences::migrateDefaultSearchFilters()
 
 std::vector<SearchFilterPreference> Preferences::searchFilters() const
 {
+    if (cachedSearchFilters_) {
+        return *cachedSearchFilters_;
+    }
+
     const QStringList ids = settings_.value(QStringLiteral("searchFilters/filterIds")).toStringList();
 
     std::vector<SearchFilterPreference> out;
@@ -715,11 +740,13 @@ std::vector<SearchFilterPreference> Preferences::searchFilters() const
         }
     }
 
+    cachedSearchFilters_ = out;
     return out;
 }
 
 void Preferences::saveSearchFilters(const std::vector<SearchFilterPreference>& filters)
 {
+    cachedSearchFilters_.reset();
     const QStringList oldIds = settings_.value(QStringLiteral("searchFilters/filterIds")).toStringList();
 
     for (const QString& oldId : oldIds) {
@@ -787,18 +814,21 @@ void Preferences::restoreDefaultSearchFilters()
 
 SearchInteractionPreferences Preferences::searchInteraction() const
 {
-    return {
-        .debounceEnabled = settings_.value(
-            QStringLiteral("search/debounceEnabled"), false).toBool(),
-        .debounceDelayMs = std::clamp(settings_.value(
-            QStringLiteral("search/debounceDelayMs"), 500).toInt(), 1, 2000),
-        .debounceShortQueriesOnly = settings_.value(
-            QStringLiteral("search/debounceShortQueriesOnly"), true).toBool(),
-        .immediateSearchMinCharacters = std::clamp(settings_.value(
-            QStringLiteral("search/immediateSearchMinCharacters"), 3).toInt(), 2, 100),
-        .showEmptyQueryResults = settings_.value(
-            QStringLiteral("search/showEmptyQueryResults"), true).toBool(),
-    };
+    if (!cachedSearchInteraction_) {
+        cachedSearchInteraction_ = SearchInteractionPreferences{
+            .debounceEnabled = settings_.value(
+                QStringLiteral("search/debounceEnabled"), false).toBool(),
+            .debounceDelayMs = std::clamp(settings_.value(
+                QStringLiteral("search/debounceDelayMs"), 500).toInt(), 1, 2000),
+            .debounceShortQueriesOnly = settings_.value(
+                QStringLiteral("search/debounceShortQueriesOnly"), true).toBool(),
+            .immediateSearchMinCharacters = std::clamp(settings_.value(
+                QStringLiteral("search/immediateSearchMinCharacters"), 3).toInt(), 2, 100),
+            .showEmptyQueryResults = settings_.value(
+                QStringLiteral("search/showEmptyQueryResults"), true).toBool(),
+        };
+    }
+    return *cachedSearchInteraction_;
 }
 
 void Preferences::setSearchInteraction(SearchInteractionPreferences preference)
@@ -806,6 +836,7 @@ void Preferences::setSearchInteraction(SearchInteractionPreferences preference)
     preference.debounceDelayMs = std::clamp(preference.debounceDelayMs, 1, 2000);
     preference.immediateSearchMinCharacters =
         std::clamp(preference.immediateSearchMinCharacters, 2, 100);
+    cachedSearchInteraction_ = preference;
 
     settings_.setValue(QStringLiteral("search/debounceEnabled"),
                        preference.debounceEnabled);

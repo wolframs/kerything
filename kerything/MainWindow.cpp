@@ -647,12 +647,8 @@ MainWindow::MainWindow(
     installHoverRowHighlight(tableView_);
 
     // Full-row hover
-    // tableView->setItemDelegate(new HoverRowDelegate(this));
     tableView_->setMouseTracking(true);
     tableView_->viewport()->setMouseTracking(true);
-    // connect(tableView, &QAbstractItemView::entered, this, &MainWindow::onTableHovered);
-    // connect(tableView, &QAbstractItemView::viewportEntered, this, &MainWindow::onTableViewportHovered);
-    tableView_->viewport()->installEventFilter(this);
 
     // --- Drag and Drop Configuration ---
     // setDragEnabled(true) tells the view to start a drag if the user moves the
@@ -704,9 +700,12 @@ MainWindow::MainWindow(
 
     // --- Action State Management ---
     auto updateActionStates = [this]() {
-        const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
-        const qsizetype count = selectedRows.count();
-        const qsizetype mountedCount = model_ ? model_->mountedRowCount(selectedRows) : 0;
+        const FileModel::SelectionRowCounts rowCounts =
+            (model_ && tableView_->selectionModel())
+                ? model_->selectionRowCounts(tableView_->selectionModel()->selection())
+                : FileModel::SelectionRowCounts{};
+        const qsizetype count = rowCounts.selectedCount;
+        const qsizetype mountedCount = rowCounts.mountedCount;
         const bool hasMountedSelection = mountedCount > 0;
 
         // Open: enabled if at least one selected item is currently mounted.
@@ -2045,6 +2044,12 @@ void MainWindow::applyNewWindowState(const NewWindowState& state)
 
 int MainWindow::preferredLiveRefreshIntervalMs() const
 {
+    // Exposed windows behind other apps on Wayland/X11 do not need 1-2s full
+    // refreshes; throttle to 15s while unfocused and refresh immediately on focus.
+    if (!isActiveWindow()) {
+        return 15'000;
+    }
+
     const int rows = resultCount();
 
     if (rows >= 2'000'000) {
@@ -2945,18 +2950,39 @@ void MainWindow::updatePreview()
         return;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
-    if (selectedRows.isEmpty()) {
+    const QItemSelection selection = tableView_->selectionModel()->selection();
+    int singleSelectedRow = -1;
+    qsizetype selectedRowCount = 0;
+
+    for (const QItemSelectionRange& range : selection) {
+        if (range.model() != model_ || !range.isValid() || range.left() != 0) {
+            continue;
+        }
+        const int top = std::max(0, range.top());
+        const int bottom = std::min(model_->rowCount() - 1, range.bottom());
+        if (top > bottom) {
+            continue;
+        }
+        selectedRowCount += (bottom - top + 1);
+        if (singleSelectedRow < 0) {
+            singleSelectedRow = top;
+        }
+        if (selectedRowCount > 1) {
+            break;
+        }
+    }
+
+    if (selectedRowCount == 0) {
         previewPane_->clearPreview(QStringLiteral("No item selected"));
         return;
     }
 
-    if (selectedRows.size() > 1) {
+    if (selectedRowCount > 1) {
         previewPane_->clearPreview(QStringLiteral("Multiple items selected"));
         return;
     }
 
-    const int row = selectedRows.first().row();
+    const int row = singleSelectedRow;
     if (!model_->isMountedRow(row)) {
         previewPane_->showUnmounted();
         return;
@@ -3271,7 +3297,6 @@ void MainWindow::setRegexEnabled(bool enabled)
     updateSearchOptionChips();
     updateSearchMenuTitle();
     updateSearchLineFilterHint();
-    refreshSearchHighlighting();
     updateSearch(searchLine_ ? searchLine_->text() : QString());
 }
 
@@ -3359,16 +3384,38 @@ std::vector<IndexController::RecordHandle> MainWindow::captureSelectedRecordHand
         return handles;
     }
 
-    const QModelIndexList selectedRows = tableView_->selectionModel()->selectedRows();
-    handles.reserve(static_cast<std::size_t>(selectedRows.size()));
-
-    for (const QModelIndex& index : selectedRows) {
-        if (!index.isValid()) {
+    static constexpr qsizetype MaxCapturedSelectionHandles = 50'000;
+    const QItemSelection selection = tableView_->selectionModel()->selection();
+    qsizetype totalRows = 0;
+    for (const QItemSelectionRange& range : selection) {
+        if (range.model() != model_ || !range.isValid() || range.left() != 0) {
             continue;
         }
+        const int top = std::max(0, range.top());
+        const int bottom = std::min(model_->rowCount() - 1, range.bottom());
+        if (top <= bottom) {
+            totalRows += (bottom - top + 1);
+            if (totalRows > MaxCapturedSelectionHandles) {
+                return handles;
+            }
+        }
+    }
 
-        if (std::optional<IndexController::RecordHandle> handle = model_->recordHandleForRow(index.row())) {
-            handles.push_back(*handle);
+    if (totalRows == 0) {
+        return handles;
+    }
+
+    handles.reserve(static_cast<std::size_t>(totalRows));
+    for (const QItemSelectionRange& range : selection) {
+        if (range.model() != model_ || !range.isValid() || range.left() != 0) {
+            continue;
+        }
+        const int top = std::max(0, range.top());
+        const int bottom = std::min(model_->rowCount() - 1, range.bottom());
+        for (int row = top; row <= bottom; ++row) {
+            if (std::optional<IndexController::RecordHandle> handle = model_->recordHandleForRow(row)) {
+                handles.push_back(*handle);
+            }
         }
     }
 
@@ -3414,23 +3461,33 @@ void MainWindow::restoreSelectedRecordHandles(
         return;
     }
 
+    const FileModel::MatchedSelectionRows matched =
+        model_->matchRecordHandles(selectedHandles, currentHandle);
+
+    if (matched.matchedRows.empty()) {
+        tableView_->setCurrentIndex(QModelIndex());
+        return;
+    }
+
+    const int lastColumn = model_->columnCount() - 1;
     QItemSelection selection;
 
-    for (const IndexController::RecordHandle& handle : selectedHandles) {
-        const int row = model_->rowForRecordHandle(handle);
-
-        if (row < 0) {
-            continue;
+    // Coalesce consecutive matched rows into single QItemSelectionRange entries.
+    std::size_t i = 0;
+    while (i < matched.matchedRows.size()) {
+        const int rangeStart = matched.matchedRows[i];
+        int rangeEnd = rangeStart;
+        while (i + 1 < matched.matchedRows.size() &&
+               matched.matchedRows[i + 1] == rangeEnd + 1) {
+            ++i;
+            rangeEnd = matched.matchedRows[i];
         }
-
-        const QModelIndex left = model_->index(row, 0);
-        const QModelIndex right = model_->index(row, model_->columnCount() - 1);
-
-        if (!left.isValid() || !right.isValid()) {
-            continue;
+        const QModelIndex topLeft = model_->index(rangeStart, 0);
+        const QModelIndex bottomRight = model_->index(rangeEnd, lastColumn);
+        if (topLeft.isValid() && bottomRight.isValid()) {
+            selection.select(topLeft, bottomRight);
         }
-
-        selection.select(left, right);
+        ++i;
     }
 
     if (selection.isEmpty()) {
@@ -3438,20 +3495,16 @@ void MainWindow::restoreSelectedRecordHandles(
         return;
     }
 
+    // select() emits selectionChanged, which already invokes updatePreview().
     selectionModel->select(selection, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
 
-    if (currentHandle) {
-        const int currentRow = model_->rowForRecordHandle(*currentHandle);
-
-        if (currentRow >= 0) {
-            const QModelIndex restoredCurrentIndex = model_->index(currentRow, 0);
-
-            if (restoredCurrentIndex.isValid()) {
-                selectionModel->setCurrentIndex(
-                    restoredCurrentIndex,
-                    QItemSelectionModel::NoUpdate
-                );
-            }
+    if (matched.currentRow >= 0) {
+        const QModelIndex restoredCurrentIndex = model_->index(matched.currentRow, 0);
+        if (restoredCurrentIndex.isValid()) {
+            selectionModel->setCurrentIndex(
+                restoredCurrentIndex,
+                QItemSelectionModel::NoUpdate
+            );
         }
     }
 
@@ -3462,8 +3515,6 @@ void MainWindow::restoreSelectedRecordHandles(
     if (tableView_->horizontalScrollBar()) {
         tableView_->horizontalScrollBar()->setValue(horizontalScrollValue);
     }
-
-    updatePreview();
 }
 
 #ifdef KERYTHING_ENABLE_MEMORY_STATS

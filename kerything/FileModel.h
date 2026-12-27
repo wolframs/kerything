@@ -5,6 +5,7 @@
 #define KERYTHING_FILEMODEL_H
 
 #include <QAbstractTableModel>
+#include <QHash>
 #include <QItemSelection>
 #include <vector>
 
@@ -34,8 +35,26 @@ public:
         quint64 fileBytes = 0;
     };
 
+    struct SelectionRowCounts {
+        qsizetype selectedCount = 0;
+        qsizetype mountedCount = 0;
+    };
+
     /** @brief Totals indexed metadata for selected rows, excluding folder sizes and contents. */
     [[nodiscard]] SelectionSummary selectionSummary(const QItemSelection& selection) const;
+
+    /** @brief Counts total and mounted rows in a selection without materializing QModelIndexList. */
+    [[nodiscard]] SelectionRowCounts selectionRowCounts(const QItemSelection& selection) const;
+
+    /** @brief Resolves a set of previously captured handles to current rows in O(K + N). */
+    struct MatchedSelectionRows {
+        std::vector<int> matchedRows;
+        int currentRow = -1;
+    };
+    [[nodiscard]] MatchedSelectionRows matchRecordHandles(
+        const std::vector<IndexController::RecordHandle>& selectedHandles,
+        const std::optional<IndexController::RecordHandle>& currentHandle
+    ) const;
 
     /**
      * @brief Configures the search highlight terms and their display options for the model.
@@ -184,9 +203,21 @@ public:
 private:
     void trimSearchResultsOverCapacity();
 
+    struct ParentPathCacheKey {
+        uint64_t key = 0;
+        uint8_t generation = 0;
+        bool operator==(const ParentPathCacheKey&) const = default;
+    };
+
+    friend std::size_t qHash(const ParentPathCacheKey& k, std::size_t seed = 0) noexcept {
+        return qHashMulti(seed, k.key, k.generation);
+    }
+
     AppController* controller_ = nullptr;
     std::vector<IndexController::RecordHandle> searchResults_;
     IndexController::SortScratch sortScratch_;
+    mutable QHash<ParentPathCacheKey, QString> mountedParentPathCache_;
+    mutable QHash<uint64_t, QString> formattedTimeCache_;
     QStringList searchHighlightTerms_;
     bool searchHighlightTermsEnabled_ = true;
     bool searchHighlightMatchCase_ = false;
