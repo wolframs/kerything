@@ -2546,6 +2546,14 @@ void AppController::startNextPendingIndexSave()
                 return result;
             }
 
+            // Compact dead tombstones and orphaned string-pool bytes before
+            // persisting to disk so deleted entries do not accumulate across restarts.
+            if (snapshot->deletedRecordCount > 0 &&
+                (snapshot->deletedRecordCount >= 10'000 ||
+                 snapshot->deletedRecordCount * 20 >= snapshot->fileRecords.size())) {
+                IndexController::compactCoreSnapshot(*snapshot);
+            }
+
             result.recordCount = static_cast<qsizetype>(snapshot->fileRecords.size());
             result.stringPoolBytes = static_cast<qsizetype>(snapshot->stringPool.size());
 

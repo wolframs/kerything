@@ -4,6 +4,7 @@
 #include "IndexController.h"
 
 #include <algorithm>
+#include <array>
 #include <iostream>
 #include <shared_mutex>
 #include <mutex>
@@ -11,6 +12,7 @@
 #include <charconv>
 #include <limits>
 #include <numeric>
+#include <thread>
 #include <utility>
 #include <unistd.h>
 
@@ -103,21 +105,6 @@ namespace {
         }
 
         return false;
-    }
-
-    void appendCompressedPosting(
-        std::vector<uint8_t>& postings,
-        uint32_t recordIdx,
-        uint32_t& previousRecordIdx,
-        bool& firstPosting
-    ) {
-        const uint32_t encodedValue = firstPosting
-            ? recordIdx
-            : recordIdx - previousRecordIdx;
-
-        appendUnsignedVarint(encodedValue, postings);
-        previousRecordIdx = recordIdx;
-        firstPosting = false;
     }
 
     // Overload using TrigramEntry
@@ -2245,67 +2232,6 @@ namespace {
         return total;
     }
 
-    void buildCompactTrigramIndexFromSortedEntries(
-        const std::vector<IndexController::TrigramEntry>& sortedEntries,
-        std::vector<IndexController::TrigramRange>& ranges,
-        std::vector<uint8_t>& postings)
-    {
-        ranges.clear();
-        postings.clear();
-
-        if (sortedEntries.empty()) {
-            ranges.shrink_to_fit();
-            postings.shrink_to_fit();
-            return;
-        }
-
-        // Varint-delta encoded postings are usually much smaller than the raw
-        // uint32_t posting stream. Reserving the raw byte size prevents repeated
-        // reallocations during the first build while still allowing shrink_to_fit()
-        // to release the unused tail below.
-        postings.reserve(sortedEntries.size() * sizeof(uint32_t));
-
-        std::size_t i = 0;
-
-        while (i < sortedEntries.size()) {
-            const uint32_t trigram = sortedEntries[i].trigram;
-            const uint32_t offset = static_cast<uint32_t>(postings.size());
-
-            uint32_t count = 0;
-            uint32_t previousRecordIdx = 0;
-            bool firstPosting = true;
-
-            do {
-                appendCompressedPosting(
-                    postings,
-                    sortedEntries[i].recordIdx,
-                    previousRecordIdx,
-                    firstPosting
-                );
-
-                ++count;
-                ++i;
-            } while (i < sortedEntries.size() && sortedEntries[i].trigram == trigram);
-
-            ranges.push_back({
-                trigram,
-                offset,
-                count
-            });
-        }
-
-        ranges.shrink_to_fit();
-        postings.shrink_to_fit();
-    }
-
-    void buildCompactBigramIndexFromSortedEntries(
-        const std::vector<IndexController::BigramEntry>& sortedEntries,
-        std::vector<IndexController::BigramRange>& ranges,
-        std::vector<uint8_t>& postings)
-    {
-        buildCompactTrigramIndexFromSortedEntries(sortedEntries, ranges, postings);
-    }
-
     RegexPrefilterPlan buildRegexPrefilterPlan(
         std::string_view pattern,
         std::string_view lowercasePattern
@@ -3201,101 +3127,526 @@ void IndexController::setSavedIndexInfoProvider(SavedIndexInfoProvider provider)
     savedIndexInfoProvider_ = std::move(provider);
 }
 
+void IndexController::DeviceIndex::buildTrigramIndexParallel()
+{
+#ifdef KERYTHING_ENABLE_LOGGING
+    std::cerr << "Building compact trigram index in parallel (partitioned radix)..." << std::endl;
+#endif
+
+    // Release previous trigram & live-delta storage before building so peak RAM
+    // never holds both old and new postings simultaneously.
+    std::vector<TrigramRange>{}.swap(trigramRanges);
+    std::vector<uint8_t>{}.swap(trigramPostings);
+    std::vector<TrigramEntry>{}.swap(liveDeltaFlatIndex);
+    std::vector<TrigramEntry>{}.swap(liveDeltaTrigramRecent);
+    sortedLiveDeltaTrigramRecentCount = 0;
+
+    const std::size_t numRecords = fileRecords.size();
+    if (numRecords == 0) {
+        return;
+    }
+
+    const std::size_t numWorkers = (numRecords < 4096)
+        ? std::size_t{1}
+        : std::clamp<std::size_t>(std::max(1u, std::thread::hardware_concurrency()), 1, 8);
+
+    std::vector<uint32_t> chunkBounds(numWorkers + 1, 0);
+    for (std::size_t w = 0; w <= numWorkers; ++w) {
+        chunkBounds[w] = static_cast<uint32_t>((numRecords * w) / numWorkers);
+    }
+
+    // Pass 1: count raw trigrams per leading byte c0 across each worker's chunk.
+    std::vector<std::array<uint32_t, 256>> workerC0Counts(numWorkers);
+    for (auto& arr : workerC0Counts) {
+        arr.fill(0);
+    }
+
+    std::vector<std::size_t> workerIds(numWorkers);
+    std::iota(workerIds.begin(), workerIds.end(), std::size_t{0});
+
+    auto countChunk = [&](std::size_t w) {
+        auto& counts = workerC0Counts[w];
+        const uint32_t begin = chunkBounds[w];
+        const uint32_t end = chunkBounds[w + 1];
+        for (uint32_t i = begin; i < end; ++i) {
+            if (isDeletedRecord(i)) {
+                continue;
+            }
+            const FileRecord& rec = fileRecords[i];
+            if (rec.nameLen < 3) {
+                continue;
+            }
+            const std::string_view name = lowercaseRecordName(rec, i);
+            if (name.size() < 3) {
+                continue;
+            }
+            const std::size_t limit = name.size() - 2;
+            for (std::size_t j = 0; j < limit; ++j) {
+                ++counts[static_cast<unsigned char>(name[j])];
+            }
+        }
+    };
+
+    if (numWorkers > 1) {
+        std::for_each(std::execution::par, workerIds.begin(), workerIds.end(), countChunk);
+    } else {
+        countChunk(0);
+    }
+
+    std::array<std::size_t, 256> totalC0Counts{};
+    std::size_t totalRawTrigrams = 0;
+    for (std::size_t c0 = 0; c0 < 256; ++c0) {
+        std::size_t sum = 0;
+        for (std::size_t w = 0; w < numWorkers; ++w) {
+            sum += workerC0Counts[w][c0];
+        }
+        totalC0Counts[c0] = sum;
+        totalRawTrigrams += sum;
+    }
+
+    if (totalRawTrigrams == 0) {
+        return;
+    }
+
+    // Group non-empty c0 buckets in ascending order into bounded-memory batches
+    // so temporary extraction + counting-sort buffers stay ~150-220 MB even on
+    // multi-million-file drives (instead of multi-GB full-array sorts).
+    static constexpr std::size_t MaxBatchEntries = 16'000'000;
+    static constexpr std::size_t MaxBatchBuckets = 32;
+
+    struct C0Batch {
+        std::vector<uint8_t> buckets;
+    };
+
+    std::vector<C0Batch> batches;
+    {
+        C0Batch current;
+        std::size_t currentEntries = 0;
+        for (std::size_t c0 = 0; c0 < 256; ++c0) {
+            const std::size_t count = totalC0Counts[c0];
+            if (count == 0) {
+                continue;
+            }
+            if (!current.buckets.empty() &&
+                (currentEntries + count > MaxBatchEntries ||
+                 current.buckets.size() >= MaxBatchBuckets)) {
+                batches.push_back(std::move(current));
+                current = {};
+                currentEntries = 0;
+            }
+            current.buckets.push_back(static_cast<uint8_t>(c0));
+            currentEntries += count;
+        }
+        if (!current.buckets.empty()) {
+            batches.push_back(std::move(current));
+        }
+    }
+
+    // Compressed delta-varint postings average ~1.4-1.8 bytes per raw trigram.
+    trigramPostings.reserve(totalRawTrigrams + totalRawTrigrams / 2);
+
+    for (const C0Batch& batch : batches) {
+        const std::size_t batchCount = batch.buckets.size();
+        std::array<int8_t, 256> bucketToLocal{};
+        bucketToLocal.fill(-1);
+        for (std::size_t b = 0; b < batchCount; ++b) {
+            bucketToLocal[batch.buckets[b]] = static_cast<int8_t>(b);
+        }
+
+        // Packed entry: (uint64_t(lo16) << 32) | recordIdx.
+        // Because each worker scans its contiguous record chunk in ascending order,
+        // concatenating worker 0..W-1 for each c0 is already sorted by recordIdx.
+        std::vector<std::vector<std::vector<uint64_t>>> workerBuckets(numWorkers);
+        for (std::size_t w = 0; w < numWorkers; ++w) {
+            workerBuckets[w].resize(batchCount);
+            for (std::size_t b = 0; b < batchCount; ++b) {
+                workerBuckets[w][b].reserve(workerC0Counts[w][batch.buckets[b]]);
+            }
+        }
+
+        auto extractChunk = [&](std::size_t w) {
+            auto& localBuckets = workerBuckets[w];
+            const uint32_t begin = chunkBounds[w];
+            const uint32_t end = chunkBounds[w + 1];
+            for (uint32_t i = begin; i < end; ++i) {
+                if (isDeletedRecord(i)) {
+                    continue;
+                }
+                const FileRecord& rec = fileRecords[i];
+                if (rec.nameLen < 3) {
+                    continue;
+                }
+                const std::string_view name = lowercaseRecordName(rec, i);
+                if (name.size() < 3) {
+                    continue;
+                }
+                const std::size_t limit = name.size() - 2;
+                for (std::size_t j = 0; j < limit; ++j) {
+                    const int8_t localIdx = bucketToLocal[static_cast<unsigned char>(name[j])];
+                    if (localIdx < 0) {
+                        continue;
+                    }
+                    const uint64_t lo16 =
+                        (static_cast<uint64_t>(static_cast<unsigned char>(name[j + 1])) << 8) |
+                        static_cast<uint64_t>(static_cast<unsigned char>(name[j + 2]));
+                    localBuckets[static_cast<std::size_t>(localIdx)].push_back(
+                        (lo16 << 32) | static_cast<uint64_t>(i)
+                    );
+                }
+            }
+        };
+
+        if (numWorkers > 1) {
+            std::for_each(std::execution::par, workerIds.begin(), workerIds.end(), extractChunk);
+        } else {
+            extractChunk(0);
+        }
+
+        // Stable 16-bit counting sort + delta-varint compression per c0 in parallel.
+        struct CompressedBucket {
+            std::vector<TrigramRange> ranges;
+            std::vector<uint8_t> postings;
+        };
+
+        std::vector<CompressedBucket> compressed(batchCount);
+        std::vector<std::size_t> bucketIds(batchCount);
+        std::iota(bucketIds.begin(), bucketIds.end(), std::size_t{0});
+
+        auto compressBucket = [&](std::size_t b) {
+            const uint32_t c0 = batch.buckets[b];
+            const std::size_t totalForBucket = totalC0Counts[c0];
+            if (totalForBucket == 0) {
+                return;
+            }
+
+            std::vector<uint32_t> counts(65536, 0);
+            for (std::size_t w = 0; w < numWorkers; ++w) {
+                for (const uint64_t packed : workerBuckets[w][b]) {
+                    ++counts[static_cast<uint32_t>(packed >> 32)];
+                }
+            }
+
+            std::vector<uint32_t> offsets(65537, 0);
+            uint32_t running = 0;
+            std::size_t nonEmptyLo16 = 0;
+            for (std::size_t lo = 0; lo < 65536; ++lo) {
+                offsets[lo] = running;
+                if (counts[lo] > 0) {
+                    running += counts[lo];
+                    ++nonEmptyLo16;
+                }
+            }
+            offsets[65536] = running;
+
+            std::vector<uint32_t> writePos(offsets.begin(), offsets.begin() + 65536);
+            std::vector<uint32_t> sortedRecs(running);
+
+            for (std::size_t w = 0; w < numWorkers; ++w) {
+                auto& src = workerBuckets[w][b];
+                for (const uint64_t packed : src) {
+                    const uint32_t lo = static_cast<uint32_t>(packed >> 32);
+                    sortedRecs[writePos[lo]++] = static_cast<uint32_t>(packed);
+                }
+                std::vector<uint64_t>{}.swap(src);
+            }
+
+            CompressedBucket& out = compressed[b];
+            out.ranges.reserve(nonEmptyLo16);
+            out.postings.reserve(totalForBucket + totalForBucket / 2 + 16);
+
+            const uint32_t c0Prefix = c0 << 16;
+            for (uint32_t lo = 0; lo < 65536; ++lo) {
+                const uint32_t start = offsets[lo];
+                const uint32_t end = offsets[lo + 1];
+                if (start == end) {
+                    continue;
+                }
+
+                const uint32_t postingOffset = static_cast<uint32_t>(out.postings.size());
+                uint32_t count = 0;
+                uint32_t prevRec = 0;
+                bool first = true;
+
+                for (uint32_t pos = start; pos < end; ++pos) {
+                    const uint32_t recIdx = sortedRecs[pos];
+                    if (!first && recIdx == prevRec) {
+                        continue;
+                    }
+                    const uint32_t delta = first ? recIdx : (recIdx - prevRec);
+                    appendUnsignedVarint(delta, out.postings);
+                    prevRec = recIdx;
+                    first = false;
+                    ++count;
+                }
+
+                out.ranges.push_back({c0Prefix | lo, postingOffset, count});
+            }
+        };
+
+        if (numWorkers > 1 && batchCount > 1) {
+            std::for_each(std::execution::par, bucketIds.begin(), bucketIds.end(), compressBucket);
+        } else {
+            for (std::size_t b = 0; b < batchCount; ++b) {
+                compressBucket(b);
+            }
+        }
+
+        for (std::size_t b = 0; b < batchCount; ++b) {
+            CompressedBucket& cb = compressed[b];
+            if (cb.ranges.empty()) {
+                continue;
+            }
+            const uint32_t baseOffset = static_cast<uint32_t>(trigramPostings.size());
+            trigramRanges.reserve(trigramRanges.size() + cb.ranges.size());
+            for (TrigramRange range : cb.ranges) {
+                range.offset += baseOffset;
+                trigramRanges.push_back(range);
+            }
+            trigramPostings.insert(
+                trigramPostings.end(),
+                cb.postings.begin(),
+                cb.postings.end()
+            );
+            std::vector<TrigramRange>{}.swap(cb.ranges);
+            std::vector<uint8_t>{}.swap(cb.postings);
+        }
+    }
+
+    trigramRanges.shrink_to_fit();
+    trigramPostings.shrink_to_fit();
+
+#if defined(__GLIBC__)
+    ::malloc_trim(0);
+#endif
+
+#ifdef KERYTHING_ENABLE_LOGGING
+    std::cerr << "Finished compact trigram index"
+              << " ranges=" << trigramRanges.size()
+              << " compressedPostingBytes=" << trigramPostings.size()
+              << "\n";
+#endif
+}
+
 void IndexController::DeviceIndex::buildBigramIndexParallel()
 {
 #ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Building compact bigram index in parallel..." << std::endl;
+    std::cerr << "Building compact bigram index in parallel (direct varint)..." << std::endl;
 #endif
 
-    liveDeltaBigramFlatIndex.clear();
-    liveDeltaBigramRecent.clear();
+    // Release previous bigram & live-delta storage first.
+    std::vector<BigramRange>{}.swap(bigramRanges);
+    std::vector<uint8_t>{}.swap(bigramPostings);
+    std::vector<BigramEntry>{}.swap(liveDeltaBigramFlatIndex);
+    std::vector<BigramEntry>{}.swap(liveDeltaBigramRecent);
     sortedLiveDeltaBigramRecentCount = 0;
 
-    std::size_t totalBigrams = 0;
-
-    for (const FileRecord& rec : fileRecords) {
-        if (rec.nameLen >= 2) {
-            totalBigrams += rec.nameLen - 1;
-        }
-    }
-
-    std::vector<BigramEntry> flatEntries;
-    flatEntries.resize(totalBigrams);
-
     const std::size_t numRecords = fileRecords.size();
-    std::vector<std::size_t> startOffsets(numRecords);
+    if (numRecords == 0) {
+        return;
+    }
 
-    std::size_t currentOffset = 0;
-    for (std::size_t i = 0; i < numRecords; ++i) {
-        startOffsets[i] = currentOffset;
+    const std::size_t numWorkers = (numRecords < 4096)
+        ? std::size_t{1}
+        : std::clamp<std::size_t>(std::max(1u, std::thread::hardware_concurrency()), 1, 8);
 
-        if (fileRecords[i].nameLen >= 2) {
-            currentOffset += fileRecords[i].nameLen - 1;
+    std::vector<uint32_t> chunkBounds(numWorkers + 1, 0);
+    for (std::size_t w = 0; w <= numWorkers; ++w) {
+        chunkBounds[w] = static_cast<uint32_t>((numRecords * w) / numWorkers);
+    }
+
+    // Pass 1: count raw bigrams across all live records in parallel.
+    std::vector<std::vector<uint32_t>> workerCounts(numWorkers, std::vector<uint32_t>(65536, 0));
+    std::vector<std::size_t> workerIds(numWorkers);
+    std::iota(workerIds.begin(), workerIds.end(), std::size_t{0});
+
+    auto countChunk = [&](std::size_t w) {
+        auto& counts = workerCounts[w];
+        const uint32_t begin = chunkBounds[w];
+        const uint32_t end = chunkBounds[w + 1];
+        for (uint32_t i = begin; i < end; ++i) {
+            if (isDeletedRecord(i)) {
+                continue;
+            }
+            const FileRecord& rec = fileRecords[i];
+            if (rec.nameLen < 2) {
+                continue;
+            }
+            const std::string_view name = lowercaseRecordName(rec, i);
+            if (name.size() < 2) {
+                continue;
+            }
+            const std::size_t limit = name.size() - 1;
+            for (std::size_t j = 0; j < limit; ++j) {
+                const uint16_t bg =
+                    (static_cast<uint16_t>(static_cast<unsigned char>(name[j])) << 8) |
+                    static_cast<uint16_t>(static_cast<unsigned char>(name[j + 1]));
+                ++counts[bg];
+            }
+        }
+    };
+
+    if (numWorkers > 1) {
+        std::for_each(std::execution::par, workerIds.begin(), workerIds.end(), countChunk);
+    } else {
+        countChunk(0);
+    }
+
+    std::vector<uint32_t> globalCounts(65536, 0);
+    std::vector<uint16_t> activeBigrams;
+    activeBigrams.reserve(8192);
+    std::size_t totalRawBigrams = 0;
+
+    for (uint32_t bg = 0; bg < 65536; ++bg) {
+        uint32_t sum = 0;
+        for (std::size_t w = 0; w < numWorkers; ++w) {
+            sum += workerCounts[w][bg];
+        }
+        if (sum > 0) {
+            globalCounts[bg] = sum;
+            activeBigrams.push_back(static_cast<uint16_t>(bg));
+            totalRawBigrams += sum;
         }
     }
 
-    std::vector<uint32_t> workIndices(numRecords);
-    std::iota(workIndices.begin(), workIndices.end(), 0);
+    workerCounts.clear();
+    workerCounts.shrink_to_fit();
 
-    std::for_each(
-        std::execution::par,
-        workIndices.begin(),
-        workIndices.end(),
-        [&](uint32_t i) {
+    if (activeBigrams.empty()) {
+        return;
+    }
+
+    // Greedily assign active bigrams to workers (largest first) for even load balancing.
+    std::vector<uint16_t> sortedByLoad = activeBigrams;
+    std::sort(
+        sortedByLoad.begin(),
+        sortedByLoad.end(),
+        [&](uint16_t a, uint16_t b) {
+            return globalCounts[a] > globalCounts[b];
+        }
+    );
+
+    std::vector<uint8_t> ownerByBigram(65536, 0xFF);
+    std::vector<uint16_t> localIdByBigram(65536, 0);
+    std::vector<std::size_t> workerLoads(numWorkers, 0);
+    std::vector<std::vector<uint16_t>> workerBigrams(numWorkers);
+
+    for (const uint16_t bg : sortedByLoad) {
+        std::size_t bestWorker = 0;
+        for (std::size_t w = 1; w < numWorkers; ++w) {
+            if (workerLoads[w] < workerLoads[bestWorker]) {
+                bestWorker = w;
+            }
+        }
+        ownerByBigram[bg] = static_cast<uint8_t>(bestWorker);
+        localIdByBigram[bg] = static_cast<uint16_t>(workerBigrams[bestWorker].size());
+        workerBigrams[bestWorker].push_back(bg);
+        workerLoads[bestWorker] += globalCounts[bg];
+    }
+
+    struct WorkerBigramState {
+        std::vector<std::vector<uint8_t>> postings;
+        std::vector<uint32_t> counts;
+    };
+
+    std::vector<WorkerBigramState> workerStates(numWorkers);
+
+    // Pass 2: each worker streams records in strictly ascending order and varint-encodes
+    // its owned bigrams directly on the fly (O(1) deduplication, zero flatEntries, zero sort).
+    auto buildWorkerBigrams = [&](std::size_t w) {
+        const auto& owned = workerBigrams[w];
+        const std::size_t ownedCount = owned.size();
+        if (ownedCount == 0) {
+            return;
+        }
+
+        WorkerBigramState& state = workerStates[w];
+        state.postings.resize(ownedCount);
+        state.counts.assign(ownedCount, 0);
+
+        for (std::size_t lid = 0; lid < ownedCount; ++lid) {
+            const std::size_t rawCount = globalCounts[owned[lid]];
+            state.postings[lid].reserve(std::max<std::size_t>(4, rawCount + rawCount / 2 + 4));
+        }
+
+        std::vector<uint32_t> lastRecord(ownedCount, std::numeric_limits<uint32_t>::max());
+        const uint8_t myWorker = static_cast<uint8_t>(w);
+
+        for (uint32_t i = 0; i < static_cast<uint32_t>(numRecords); ++i) {
+            if (isDeletedRecord(i)) {
+                continue;
+            }
             const FileRecord& rec = fileRecords[i];
-
             if (rec.nameLen < 2) {
-                return;
+                continue;
             }
-
             const std::string_view name = lowercaseRecordName(rec, i);
-
             if (name.size() < 2) {
-                return;
+                continue;
             }
 
-            std::size_t writePos = startOffsets[i];
+            const std::size_t limit = name.size() - 1;
+            for (std::size_t j = 0; j < limit; ++j) {
+                const uint16_t bg =
+                    (static_cast<uint16_t>(static_cast<unsigned char>(name[j])) << 8) |
+                    static_cast<uint16_t>(static_cast<unsigned char>(name[j + 1]));
+                if (ownerByBigram[bg] != myWorker) {
+                    continue;
+                }
 
-            for (std::size_t j = 0; j <= name.size() - 2; ++j) {
-                flatEntries[writePos++] = {
-                    (static_cast<uint32_t>(static_cast<unsigned char>(name[j])) << 8) |
-                    static_cast<uint32_t>(static_cast<unsigned char>(name[j + 1])),
-                    i
-                };
+                const uint16_t lid = localIdByBigram[bg];
+                if (lastRecord[lid] == i) {
+                    continue;
+                }
+
+                const uint32_t delta = (state.counts[lid] == 0) ? i : (i - lastRecord[lid]);
+                lastRecord[lid] = i;
+                ++state.counts[lid];
+
+                appendUnsignedVarint(delta, state.postings[lid]);
             }
         }
-    );
+    };
 
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Sorting " << flatEntries.size() << " bigrams..." << std::endl;
-#endif
+    if (numWorkers > 1) {
+        std::for_each(std::execution::par, workerIds.begin(), workerIds.end(), buildWorkerBigrams);
+    } else {
+        buildWorkerBigrams(0);
+    }
 
-    std::sort(std::execution::par, flatEntries.begin(), flatEntries.end());
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Removing duplicate bigrams..." << std::endl;
-#endif
-
-    auto last = std::unique(
-        std::execution::par,
-        flatEntries.begin(),
-        flatEntries.end(),
-        [](const auto& a, const auto& b) {
-            return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
+    // Assemble final sorted bigramRanges & bigramPostings, releasing each worker posting
+    // vector as it is copied to avoid holding double memory.
+    std::size_t totalPostingBytes = 0;
+    for (const WorkerBigramState& state : workerStates) {
+        for (const auto& vec : state.postings) {
+            totalPostingBytes += vec.size();
         }
-    );
+    }
 
-    flatEntries.erase(last, flatEntries.end());
+    bigramRanges.reserve(activeBigrams.size());
+    bigramPostings.reserve(totalPostingBytes);
 
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Compressing bigram index..." << std::endl;
+    for (const uint16_t bg : activeBigrams) {
+        const uint8_t w = ownerByBigram[bg];
+        const uint16_t lid = localIdByBigram[bg];
+        auto& vec = workerStates[w].postings[lid];
+        const uint32_t count = workerStates[w].counts[lid];
+        if (count == 0) {
+            continue;
+        }
+
+        const uint32_t offset = static_cast<uint32_t>(bigramPostings.size());
+        bigramPostings.insert(bigramPostings.end(), vec.begin(), vec.end());
+        std::vector<uint8_t>{}.swap(vec);
+
+        bigramRanges.push_back({static_cast<uint32_t>(bg), offset, count});
+    }
+
+    bigramRanges.shrink_to_fit();
+    bigramPostings.shrink_to_fit();
+
+#if defined(__GLIBC__)
+    ::malloc_trim(0);
 #endif
-
-    buildCompactBigramIndexFromSortedEntries(
-        flatEntries,
-        bigramRanges,
-        bigramPostings
-    );
 
 #ifdef KERYTHING_ENABLE_LOGGING
     std::cerr << "Finished compact bigram index"
@@ -4976,11 +5327,114 @@ std::optional<IndexController::CoreSnapshot> IndexController::coreSnapshotForDev
         snapshot.fileRecordNamespaces = device.fileRecordNamespaces;
         snapshot.stringPool = device.stringPool;
         snapshot.deletedRecordBits = device.deletedRecordBits;
+        snapshot.deletedRecordCount = device.deletedRecordCount;
 
         return snapshot;
     }
 
     return std::nullopt;
+}
+
+bool IndexController::compactCoreSnapshot(CoreSnapshot& snapshot)
+{
+    const std::size_t oldCount = snapshot.fileRecords.size();
+    if (oldCount == 0 || snapshot.deletedRecordBits.empty()) {
+        return false;
+    }
+
+    auto isDeleted = [&](std::size_t idx) noexcept -> bool {
+        const std::size_t wordIdx = idx >> 6;
+        if (wordIdx >= snapshot.deletedRecordBits.size()) {
+            return false;
+        }
+        return (snapshot.deletedRecordBits[wordIdx] & (uint64_t{1} << (idx & 63u))) != 0;
+    };
+
+    std::size_t liveCount = 0;
+    std::size_t liveStringBytes = 0;
+    for (std::size_t i = 0; i < oldCount; ++i) {
+        if (isDeleted(i)) {
+            continue;
+        }
+        ++liveCount;
+        const FileRecord& rec = snapshot.fileRecords[i];
+        if (rec.nameOffset <= snapshot.stringPool.size() &&
+            rec.nameLen <= snapshot.stringPool.size() - rec.nameOffset) {
+            liveStringBytes += rec.nameLen;
+        }
+    }
+
+    const std::size_t deadCount = oldCount - liveCount;
+    if (deadCount == 0) {
+        snapshot.deletedRecordCount = 0;
+        return false;
+    }
+
+    static constexpr uint32_t InvalidParent = 0xFFFFFFFFu;
+    std::vector<uint32_t> oldToNew(oldCount, InvalidParent);
+
+    const bool hasNamespaces =
+        !snapshot.fileRecordNamespaces.empty() &&
+        snapshot.fileRecordNamespaces.size() == oldCount;
+
+    std::vector<FileRecord> newRecords;
+    newRecords.reserve(liveCount);
+
+    std::vector<FileRecordNamespace> newNamespaces;
+    if (hasNamespaces) {
+        newNamespaces.reserve(liveCount);
+    }
+
+    std::vector<char> newStringPool;
+    newStringPool.reserve(liveStringBytes);
+
+    for (std::size_t i = 0; i < oldCount; ++i) {
+        if (isDeleted(i)) {
+            continue;
+        }
+
+        const uint32_t newIdx = static_cast<uint32_t>(newRecords.size());
+        oldToNew[i] = newIdx;
+
+        FileRecord rec = snapshot.fileRecords[i];
+        if (rec.nameLen > 0 &&
+            rec.nameOffset <= snapshot.stringPool.size() &&
+            rec.nameLen <= snapshot.stringPool.size() - rec.nameOffset) {
+            const uint32_t newOffset = static_cast<uint32_t>(newStringPool.size());
+            const char* namePtr = snapshot.stringPool.data() + rec.nameOffset;
+            newStringPool.insert(newStringPool.end(), namePtr, namePtr + rec.nameLen);
+            rec.nameOffset = newOffset;
+        } else {
+            rec.nameOffset = 0;
+            rec.nameLen = 0;
+        }
+
+        newRecords.push_back(rec);
+        if (hasNamespaces) {
+            newNamespaces.push_back(snapshot.fileRecordNamespaces[i]);
+        }
+    }
+
+    for (FileRecord& rec : newRecords) {
+        if (rec.parentRecordIdx != InvalidParent && rec.parentRecordIdx < oldCount) {
+            rec.parentRecordIdx = oldToNew[rec.parentRecordIdx];
+        } else {
+            rec.parentRecordIdx = InvalidParent;
+        }
+    }
+
+    snapshot.fileRecords = std::move(newRecords);
+    if (hasNamespaces) {
+        snapshot.fileRecordNamespaces = std::move(newNamespaces);
+    } else {
+        std::vector<FileRecordNamespace>{}.swap(snapshot.fileRecordNamespaces);
+    }
+    snapshot.stringPool = std::move(newStringPool);
+    snapshot.deletedRecordBits.assign((snapshot.fileRecords.size() + 63) / 64, 0);
+    snapshot.deletedRecordBits.shrink_to_fit();
+    snapshot.deletedRecordCount = 0;
+
+    return true;
 }
 
 std::unique_ptr<IndexController::DeviceIndex> IndexController::buildDeviceIndexFromCoreSnapshot(
@@ -6797,192 +7251,12 @@ bool IndexController::shouldRebuildBigramIndexAfterLiveUpdates(const DeviceIndex
 
 void IndexController::rebuildTrigramIndexAfterLiveUpdates(DeviceIndex& deviceIndex)
 {
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Rebuilding compact trigram index after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " ranges=" << deviceIndex.trigramRanges.size()
-              << " compressedPostingBytes=" << deviceIndex.trigramPostings.size()
-              << " liveDeltaFlatIndex=" << deviceIndex.liveDeltaFlatIndex.size()
-              << " liveDeltaTrigramRecent=" << deviceIndex.liveDeltaTrigramRecent.size()
-              << "\n";
-#endif
-
-    const std::size_t numRecords = deviceIndex.fileRecords.size();
-    std::vector<std::size_t> startOffsets(numRecords);
-    std::size_t totalTrigrams = 0;
-
-    for (std::size_t i = 0; i < numRecords; ++i) {
-        startOffsets[i] = totalTrigrams;
-        if (!deviceIndex.isDeletedRecord(static_cast<uint32_t>(i))) {
-            const std::string_view name =
-                deviceIndex.lowercaseRecordName(deviceIndex.fileRecords[i], static_cast<uint32_t>(i));
-            if (name.size() >= 3) {
-                totalTrigrams += name.size() - 2;
-            }
-        }
-    }
-
-    std::vector<TrigramEntry> rebuiltIndex(totalTrigrams);
-    std::vector<uint32_t> workIndices(numRecords);
-    std::iota(workIndices.begin(), workIndices.end(), uint32_t{0});
-
-    std::for_each(
-        std::execution::par,
-        workIndices.begin(),
-        workIndices.end(),
-        [&](uint32_t i) {
-            if (deviceIndex.isDeletedRecord(i)) {
-                return;
-            }
-            const std::string_view name =
-                deviceIndex.lowercaseRecordName(deviceIndex.fileRecords[i], i);
-            if (name.size() < 3) {
-                return;
-            }
-            std::size_t writePos = startOffsets[i];
-            for (std::size_t j = 0; j <= name.size() - 3; ++j) {
-                rebuiltIndex[writePos++] = {makeTrigram(name, j), i};
-            }
-        }
-    );
-
-    static constexpr std::size_t ParallelSortThreshold = 16'384;
-
-    if (rebuiltIndex.size() >= ParallelSortThreshold) {
-        std::sort(
-            std::execution::par,
-            rebuiltIndex.begin(),
-            rebuiltIndex.end()
-        );
-    } else {
-        std::sort(
-            rebuiltIndex.begin(),
-            rebuiltIndex.end()
-        );
-    }
-
-    auto last = std::unique(
-        rebuiltIndex.begin(),
-        rebuiltIndex.end(),
-        [](const auto& a, const auto& b) {
-            return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
-        }
-    );
-
-    rebuiltIndex.erase(last, rebuiltIndex.end());
-
-    buildCompactTrigramIndexFromSortedEntries(
-        rebuiltIndex,
-        deviceIndex.trigramRanges,
-        deviceIndex.trigramPostings
-    );
-
-    std::vector<TrigramEntry>{}.swap(deviceIndex.liveDeltaFlatIndex);
-    std::vector<TrigramEntry>{}.swap(deviceIndex.liveDeltaTrigramRecent);
-    deviceIndex.sortedLiveDeltaTrigramRecentCount = 0;
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Finished rebuilding compact trigram index after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " ranges=" << deviceIndex.trigramRanges.size()
-              << " compressedPostingBytes=" << deviceIndex.trigramPostings.size()
-              << "\n";
-#endif
+    deviceIndex.buildTrigramIndexParallel();
 }
 
 void IndexController::rebuildBigramIndexAfterLiveUpdates(DeviceIndex& deviceIndex)
 {
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Rebuilding compact bigram index after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " ranges=" << deviceIndex.bigramRanges.size()
-              << " compressedPostingBytes=" << deviceIndex.bigramPostings.size()
-              << " liveDeltaBigramFlatIndex=" << deviceIndex.liveDeltaBigramFlatIndex.size()
-              << " liveDeltaBigramRecent=" << deviceIndex.liveDeltaBigramRecent.size()
-              << "\n";
-#endif
-
-    const std::size_t numRecords = deviceIndex.fileRecords.size();
-    std::vector<std::size_t> startOffsets(numRecords);
-    std::size_t totalBigrams = 0;
-
-    for (std::size_t i = 0; i < numRecords; ++i) {
-        startOffsets[i] = totalBigrams;
-        if (!deviceIndex.isDeletedRecord(static_cast<uint32_t>(i))) {
-            const std::string_view name =
-                deviceIndex.lowercaseRecordName(deviceIndex.fileRecords[i], static_cast<uint32_t>(i));
-            if (name.size() >= 2) {
-                totalBigrams += name.size() - 1;
-            }
-        }
-    }
-
-    std::vector<BigramEntry> rebuiltIndex(totalBigrams);
-    std::vector<uint32_t> workIndices(numRecords);
-    std::iota(workIndices.begin(), workIndices.end(), uint32_t{0});
-
-    std::for_each(
-        std::execution::par,
-        workIndices.begin(),
-        workIndices.end(),
-        [&](uint32_t i) {
-            if (deviceIndex.isDeletedRecord(i)) {
-                return;
-            }
-            const std::string_view name =
-                deviceIndex.lowercaseRecordName(deviceIndex.fileRecords[i], i);
-            if (name.size() < 2) {
-                return;
-            }
-            std::size_t writePos = startOffsets[i];
-            for (std::size_t j = 0; j <= name.size() - 2; ++j) {
-                rebuiltIndex[writePos++] = {makeBigram(name, j), i};
-            }
-        }
-    );
-
-    static constexpr std::size_t ParallelSortThreshold = 16'384;
-
-    if (rebuiltIndex.size() >= ParallelSortThreshold) {
-        std::sort(
-            std::execution::par,
-            rebuiltIndex.begin(),
-            rebuiltIndex.end()
-        );
-    } else {
-        std::sort(
-            rebuiltIndex.begin(),
-            rebuiltIndex.end()
-        );
-    }
-
-    auto last = std::unique(
-        rebuiltIndex.begin(),
-        rebuiltIndex.end(),
-        [](const auto& a, const auto& b) {
-            return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
-        }
-    );
-
-    rebuiltIndex.erase(last, rebuiltIndex.end());
-
-    buildCompactBigramIndexFromSortedEntries(
-        rebuiltIndex,
-        deviceIndex.bigramRanges,
-        deviceIndex.bigramPostings
-    );
-
-    std::vector<BigramEntry>{}.swap(deviceIndex.liveDeltaBigramFlatIndex);
-    std::vector<BigramEntry>{}.swap(deviceIndex.liveDeltaBigramRecent);
-    deviceIndex.sortedLiveDeltaBigramRecentCount = 0;
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "Finished rebuilding compact bigram index after live updates"
-              << " deviceId=" << deviceIndex.deviceId.toStdString()
-              << " ranges=" << deviceIndex.bigramRanges.size()
-              << " compressedPostingBytes=" << deviceIndex.bigramPostings.size()
-              << "\n";
-#endif
+    deviceIndex.buildBigramIndexParallel();
 }
 
 void IndexController::sortLiveUpdateTrigramIndex(DeviceIndex& deviceIndex)

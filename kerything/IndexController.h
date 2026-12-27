@@ -2375,147 +2375,7 @@ public:
             preSortedRecordCount = static_cast<uint32_t>(fileRecords.size());
         }
 
-        void buildTrigramIndexParallel() {
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cerr << "Building compact trigram index in parallel..." << std::endl;
-#endif
-
-            // Clear live delta trigram index.
-            liveDeltaFlatIndex.clear();
-            liveDeltaTrigramRecent.clear();
-            sortedLiveDeltaTrigramRecentCount = 0;
-
-            // 1. Calculate how many trigrams we'll have in total to avoid reallocations
-            // (Roughly: sum of all filename lengths - 2)
-            size_t totalTrigrams = 0;
-
-            for (const auto& rec : fileRecords) {
-                if (rec.nameLen >= 3) {
-                    totalTrigrams += (rec.nameLen - 2);
-                }
-            }
-
-            std::vector<TrigramEntry> flatEntries;
-            flatEntries.resize(totalTrigrams);
-
-            // 2. Fill the temporary flat index in parallel.
-            const size_t numRecords = fileRecords.size();
-            std::vector<size_t> startOffsets(numRecords);
-
-            // This part is serial but very fast (calculating where each record starts in flatEntries)
-            size_t currentOffset = 0;
-            for (size_t i = 0; i < numRecords; ++i) {
-                startOffsets[i] = currentOffset;
-
-                if (fileRecords[i].nameLen >= 3) {
-                    currentOffset += (fileRecords[i].nameLen - 2);
-                }
-            }
-
-            std::vector<uint32_t> workIndices(numRecords);
-            std::iota(workIndices.begin(), workIndices.end(), 0);
-
-            std::for_each(std::execution::par, workIndices.begin(), workIndices.end(), [&](uint32_t i) {
-                const auto& rec = fileRecords[i];
-                if (rec.nameLen < 3) {
-                    return;
-                }
-
-                const std::string_view name = lowercaseRecordName(rec, i);
-                if (name.size() < 3) {
-                    return;
-                }
-
-                size_t writePos = startOffsets[i];
-
-                for (size_t j = 0; j <= name.length() - 3; ++j) {
-                    uint32_t tri = (static_cast<uint32_t>(static_cast<unsigned char>(name[j])) << 16) |
-                                   (static_cast<uint32_t>(static_cast<unsigned char>(name[j + 1])) << 8) |
-                                   (static_cast<uint32_t>(static_cast<unsigned char>(name[j + 2])));
-
-                    flatEntries[writePos++] = { tri, i };
-                }
-            });
-
-            // 3. Sort the entire index in parallel
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cerr << "Sorting " << flatEntries.size() << " trigrams..." << std::endl;
-#endif
-
-            std::sort(std::execution::par, flatEntries.begin(), flatEntries.end());
-
-            // 4. Remove exact duplicates (same trigram in same file)
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cerr << "Removing duplicate trigrams..." << std::endl;
-#endif
-
-            auto last = std::unique(std::execution::par, flatEntries.begin(), flatEntries.end(), [](const auto& a, const auto& b) {
-                return a.trigram == b.trigram && a.recordIdx == b.recordIdx;
-            });
-            flatEntries.erase(last, flatEntries.end());
-
-            // 5. Compress the trigram index
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cerr << "Compressing trigram index..." << std::endl;
-#endif
-
-            trigramRanges.clear();
-            trigramPostings.clear();
-
-            if (!flatEntries.empty()) {
-                trigramPostings.reserve(flatEntries.size() * sizeof(uint32_t));
-
-                std::size_t i = 0;
-
-                while (i < flatEntries.size()) {
-                    const uint32_t trigram = flatEntries[i].trigram;
-                    const uint32_t offset = static_cast<uint32_t>(trigramPostings.size());
-
-                    uint32_t count = 0;
-                    uint32_t previousRecordIdx = 0;
-                    bool firstPosting = true;
-
-                    do {
-                        const uint32_t recordIdx = flatEntries[i].recordIdx;
-                        const uint32_t encodedValue = firstPosting
-                            ? recordIdx
-                            : recordIdx - previousRecordIdx;
-
-                        uint32_t value = encodedValue;
-                        while (value >= 0x80) {
-                            trigramPostings.push_back(
-                                static_cast<uint8_t>((value & 0x7F) | 0x80)
-                            );
-                            value >>= 7;
-                        }
-
-                        trigramPostings.push_back(static_cast<uint8_t>(value));
-
-                        previousRecordIdx = recordIdx;
-                        firstPosting = false;
-                        ++count;
-                        ++i;
-                    } while (i < flatEntries.size() && flatEntries[i].trigram == trigram);
-
-                    trigramRanges.push_back({
-                        trigram,
-                        offset,
-                        count
-                    });
-                }
-            }
-
-            // 6. Reclaim memory
-            trigramRanges.shrink_to_fit();
-            trigramPostings.shrink_to_fit();
-
-#ifdef KERYTHING_ENABLE_LOGGING
-            std::cerr << "Finished compact trigram index"
-                      << " ranges=" << trigramRanges.size()
-                      << " compressedPostingBytes=" << trigramPostings.size()
-                      << "\n";
-#endif
-        }
+        void buildTrigramIndexParallel();
 
         void buildBigramIndexParallel();
 
@@ -2987,6 +2847,7 @@ public:
     [[nodiscard]] bool hasStaleIndexes() const;
     [[nodiscard]] QStringList staleDeviceIds() const;
     [[nodiscard]] std::optional<CoreSnapshot> coreSnapshotForDeviceId(const QString& deviceId) const;
+    static bool compactCoreSnapshot(CoreSnapshot& snapshot);
     bool addDeviceFromCoreSnapshot(CoreSnapshot snapshot);
     [[nodiscard]] QString memoryStatsText() const;
     [[nodiscard]] std::vector<IndexSummary> indexSummaries(bool includeSavedIndexInfo = true) const;
