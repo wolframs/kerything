@@ -133,6 +133,27 @@ public:
         QStringList mountPoints;
         QString primaryMountPoint;
         std::vector<BlockDeviceMountInfo> mounts;
+        // Cached Btrfs root id per mountPoints[i] (0 if unknown/non-Btrfs),
+        // avoiding O(M) QString comparisons inside per-record hot loops.
+        std::vector<quint64> mountPointBtrfsRootIds;
+
+        void rebuildMountPointBtrfsRootIds()
+        {
+            mountPointBtrfsRootIds.assign(
+                static_cast<std::size_t>(mountPoints.size()),
+                0
+            );
+
+            for (int i = 0; i < mountPoints.size(); ++i) {
+                const QString& mp = mountPoints.at(i);
+                for (const BlockDeviceMountInfo& mount : mounts) {
+                    if (mount.mountPoint == mp) {
+                        mountPointBtrfsRootIds[static_cast<std::size_t>(i)] = mount.btrfsRootId;
+                        break;
+                    }
+                }
+            }
+        }
 
         // unix seconds; 0 means unknown
         qint64 lastIndexedTime = 0;
@@ -303,17 +324,37 @@ public:
                 std::numeric_limits<uint8_t>::max()
             );
 
+            if (!usesNamespaceAwareMountExpansion()) {
+                for (int mountPointIdx = 0; mountPointIdx < mountPointCount; ++mountPointIdx) {
+                    fn(mountPointIdx);
+                }
+                return;
+            }
+
+            const quint64 recordFsNamespace = namespaceForRecord(recordIdx).fsNamespace;
+            if (recordFsNamespace == 0) {
+                return;
+            }
+
+            const bool hasCachedRootIds =
+                mountPointBtrfsRootIds.size() == static_cast<std::size_t>(mountPoints.size());
+
             for (int mountPointIdx = 0; mountPointIdx < mountPointCount; ++mountPointIdx) {
-                if (usesNamespaceAwareMountExpansion()) {
+                quint64 mountRootId = 0;
+                if (hasCachedRootIds) {
+                    mountRootId = mountPointBtrfsRootIds[static_cast<std::size_t>(mountPointIdx)];
+                } else {
                     const int mountInfoIndex =
                         mountInfoIndexForMountPointIndex(mountPointIdx);
-
-                    if (!mountCanExposeRecord(recordIdx, mountInfoIndex)) {
-                        continue;
+                    if (mountInfoIndex >= 0 &&
+                        mountInfoIndex < static_cast<int>(mounts.size())) {
+                        mountRootId = mounts[static_cast<std::size_t>(mountInfoIndex)].btrfsRootId;
                     }
                 }
 
-                fn(mountPointIdx);
+                if (mountRootId == recordFsNamespace) {
+                    fn(mountPointIdx);
+                }
             }
         }
 
@@ -508,7 +549,27 @@ public:
         bool childRecordIndexBuilt = false;
         std::size_t childRecordIndexLiveDeltaEntries = 0;
 
-        mutable std::vector<uint32_t> fsIndexLookupScratch;
+        // Number of leading fileRecords known to be sorted by lowercaseRecordName
+        // ascending (with valid stringPool bounds). Live appends beyond this boundary
+        // and in-place renames tracked in sorted renamedPreSortedRecords are merged on
+        // the Name-sort fast path without re-sorting the entire pre-sorted prefix.
+        uint32_t preSortedRecordCount = 0;
+        std::vector<uint32_t> renamedPreSortedRecords;
+
+        void markRenamedPreSortedRecord(uint32_t recordIdx)
+        {
+            if (recordIdx >= preSortedRecordCount) {
+                return;
+            }
+            const auto it = std::lower_bound(
+                renamedPreSortedRecords.begin(),
+                renamedPreSortedRecords.end(),
+                recordIdx
+            );
+            if (it == renamedPreSortedRecords.end() || *it != recordIdx) {
+                renamedPreSortedRecords.insert(it, recordIdx);
+            }
+        }
 
         // Lowercase mirror of names that require ASCII case folding.
         //
@@ -1066,8 +1127,6 @@ public:
             sortedLiveNamespacedFsIndexRefCount = 0;
             sortedLiveNamespacedDirectoryFsIndexRefCount = 0;
             fsIndexLiveDeltaEntries = 0;
-
-            fsIndexLookupScratch.clear();
         }
 
         void clearChildRecordIndex()
@@ -1564,16 +1623,18 @@ public:
         template <typename Ref>
         void appendFsIndexRefsForLookup(
             const std::vector<Ref>& refs,
-            uint64_t fsIndex
+            uint64_t fsIndex,
+            std::vector<uint32_t>& out
         ) const {
-            appendLiveFsIndexRefsForLookup(refs, refs.size(), fsIndex);
+            appendLiveFsIndexRefsForLookup(refs, refs.size(), fsIndex, out);
         }
 
         template <typename Ref>
         void appendLiveFsIndexRefsForLookup(
             const std::vector<Ref>& refs,
             std::size_t sortedCount,
-            uint64_t fsIndex
+            uint64_t fsIndex,
+            std::vector<uint32_t>& out
         ) const {
             if constexpr (std::is_same_v<Ref, FsIndexRecordRef32>) {
                 if (!fsIndexFitsUInt32(fsIndex)) {
@@ -1605,7 +1666,7 @@ public:
                         continue;
                     }
 
-                    fsIndexLookupScratch.push_back(it->recordIdx);
+                    out.push_back(it->recordIdx);
                 }
             }
 
@@ -1619,7 +1680,7 @@ public:
                     continue;
                 }
 
-                fsIndexLookupScratch.push_back(it->recordIdx);
+                out.push_back(it->recordIdx);
             }
         }
 
@@ -2139,27 +2200,114 @@ public:
             lowercaseNameOffsetByRecord.shrink_to_fit();
         }
 
+        void detectPreSortedRecordPrefix()
+        {
+            renamedPreSortedRecords.clear();
+            preSortedRecordCount = 0;
+
+            const uint32_t count = static_cast<uint32_t>(fileRecords.size());
+            if (count == 0) {
+                return;
+            }
+
+            // Detect the longest leading sorted subsequence while tolerating both:
+            // - clusters of non-ASCII records from older signed-char .kix files, and
+            // - scattered upward/downward in-place renames inside the sorted body.
+            struct AcceptedEntry {
+                uint32_t idx;
+                std::string_view name;
+            };
+
+            static constexpr std::size_t MaxUpwardPop = 64;
+            const std::size_t maxOverrides = std::max<std::size_t>(4096, count / 16);
+            std::vector<AcceptedEntry> recentAccepted;
+            recentAccepted.reserve(MaxUpwardPop * 2 + 8);
+
+            uint32_t lastInOrderEnd = 0;
+            std::size_t consecutiveOutOfOrder = 0;
+
+            for (uint32_t i = 0; i < count; ++i) {
+                if (isDeletedRecord(i)) {
+                    continue;
+                }
+
+                const FileRecord& rec = fileRecords[i];
+                const std::size_t offset = rec.nameOffset;
+                if (offset > stringPool.size() || rec.nameLen > stringPool.size() - offset) {
+                    renamedPreSortedRecords.push_back(i);
+                    ++consecutiveOutOfOrder;
+                    if (renamedPreSortedRecords.size() > maxOverrides || consecutiveOutOfOrder >= 256) {
+                        break;
+                    }
+                    continue;
+                }
+
+                const std::string_view name = lowercaseRecordName(rec, i);
+
+                if (recentAccepted.empty() || name >= recentAccepted.back().name) {
+                    recentAccepted.push_back({i, name});
+                    if (recentAccepted.size() > MaxUpwardPop * 2) {
+                        recentAccepted.erase(
+                            recentAccepted.begin(),
+                            recentAccepted.begin() + static_cast<std::ptrdiff_t>(MaxUpwardPop)
+                        );
+                    }
+                    lastInOrderEnd = i + 1;
+                    consecutiveOutOfOrder = 0;
+                    continue;
+                }
+
+                // Check if popping up to MaxUpwardPop recent upward spikes restores monotonicity.
+                std::size_t keepCount = recentAccepted.size();
+                while (keepCount > 0 && recentAccepted[keepCount - 1].name > name) {
+                    --keepCount;
+                }
+                const std::size_t popCount = recentAccepted.size() - keepCount;
+
+                if (popCount <= MaxUpwardPop && (keepCount > 0 || recentAccepted.size() <= MaxUpwardPop)) {
+                    for (std::size_t p = keepCount; p < recentAccepted.size(); ++p) {
+                        renamedPreSortedRecords.push_back(recentAccepted[p].idx);
+                    }
+                    recentAccepted.resize(keepCount);
+                    recentAccepted.push_back({i, name});
+                    lastInOrderEnd = i + 1;
+                    consecutiveOutOfOrder = 0;
+                    if (renamedPreSortedRecords.size() > maxOverrides) {
+                        break;
+                    }
+                    continue;
+                }
+
+                // Otherwise treat record i itself as a downward outlier.
+                renamedPreSortedRecords.push_back(i);
+                ++consecutiveOutOfOrder;
+                if (renamedPreSortedRecords.size() > maxOverrides || consecutiveOutOfOrder >= 256) {
+                    break;
+                }
+            }
+
+            preSortedRecordCount = lastInOrderEnd;
+            std::erase_if(renamedPreSortedRecords, [this](uint32_t idx) {
+                return idx >= preSortedRecordCount;
+            });
+            std::sort(renamedPreSortedRecords.begin(), renamedPreSortedRecords.end());
+            renamedPreSortedRecords.erase(
+                std::unique(renamedPreSortedRecords.begin(), renamedPreSortedRecords.end()),
+                renamedPreSortedRecords.end()
+            );
+            renamedPreSortedRecords.shrink_to_fit();
+        }
+
         void sortByNameAscendingParallel() {
             if (fileRecords.empty()) {
+                preSortedRecordCount = 0;
+                renamedPreSortedRecords.clear();
                 return;
             }
 
 #ifdef KERYTHING_ENABLE_LOGGING
             std::cerr << "Pre-sorting records by name ascending (case-insensitive) in parallel..." << std::endl;
 #endif
-
-            auto compareCaseInsensitive = [&](const FileRecord& a, const FileRecord& b) {
-                const std::string_view s1 = lowercaseRecordName(a);
-                const std::string_view s2 = lowercaseRecordName(b);
-
-                return std::lexicographical_compare(
-                    s1.begin(), s1.end(),
-                    s2.begin(), s2.end(),
-                    [](char first, char second) {
-                        return first < second;
-                    }
-                );
-            };
 
             // NOTE: We cannot simply sort 'records' because parentRecordIdx
             // depends on the original vector indices. We must re-map them.
@@ -2168,9 +2316,15 @@ public:
             std::vector<uint32_t> p(fileRecords.size());
             std::iota(p.begin(), p.end(), 0);
 
-            // 2. Sort the index mapping based on names
+            // 2. Sort the index mapping based on lowercase names using unsigned-byte
+            // string_view ordering, matching sortSearchResults(Name) identically.
             std::sort(std::execution::par, p.begin(), p.end(), [&](uint32_t i, uint32_t j) {
-                return compareCaseInsensitive(fileRecords[i], fileRecords[j]);
+                const std::string_view s1 = lowercaseRecordName(fileRecords[i], i);
+                const std::string_view s2 = lowercaseRecordName(fileRecords[j], j);
+                if (s1 != s2) {
+                    return s1 < s2;
+                }
+                return i < j;
             });
 
             // 3. Reorder records. parentRecordIdx is intentionally not remapped here,
@@ -2187,9 +2341,16 @@ public:
                 newFileRecordNamespaces.resize(fileRecordNamespaces.size());
             }
 
+            renamedPreSortedRecords.clear();
             for (size_t i = 0; i < p.size(); ++i) {
                 newRecords[i] = fileRecords[p[i]];
                 newRecords[i].parentRecordIdx = 0xFFFFFFFF;
+
+                const std::size_t nameOffset = newRecords[i].nameOffset;
+                if (nameOffset > stringPool.size() ||
+                    newRecords[i].nameLen > stringPool.size() - nameOffset) {
+                    renamedPreSortedRecords.push_back(static_cast<uint32_t>(i));
+                }
 
                 if (reorderNamespaces) {
                     newFileRecordNamespaces[i] = fileRecordNamespaces[p[i]];
@@ -2210,6 +2371,8 @@ public:
 
             lowercaseNameOffsetByRecord =
                 std::move(newLowercaseNameOffsetByRecord);
+
+            preSortedRecordCount = static_cast<uint32_t>(fileRecords.size());
         }
 
         void buildTrigramIndexParallel() {
@@ -2361,35 +2524,8 @@ public:
             recordsByExtension.clear();
             extensionIndexEntryCount = 0;
 
-            std::size_t fileCountWithExtension = 0;
-
-            for (uint32_t recordIdx = 0;
-                 recordIdx < static_cast<uint32_t>(fileRecords.size());
-                 ++recordIdx) {
-                if (isDeletedRecord(recordIdx)) {
-                    continue;
-                }
-
-                const FileRecord& record = fileRecords[recordIdx];
-
-                if ((record.flags & FileRecord_IsDir) != 0) {
-                    continue;
-                }
-
-                const std::string_view name =
-                    lowercaseRecordName(record, recordIdx);
-
-                if (name.empty()) {
-                    continue;
-                }
-
-                if (!finalExtension(name).empty()) {
-                    ++fileCountWithExtension;
-                }
-            }
-
             recordsByExtension.reserve(std::min<std::size_t>(
-                fileCountWithExtension,
+                fileRecords.size() / 64 + 64,
                 4096
             ));
 
@@ -2397,6 +2533,11 @@ public:
                  recordIdx < static_cast<uint32_t>(fileRecords.size());
                  ++recordIdx) {
                 addRecordToExtensionIndex(recordIdx);
+            }
+
+            for (auto& [extension, recordIndices] : recordsByExtension) {
+                Q_UNUSED(extension);
+                recordIndices.shrink_to_fit();
             }
 
             extensionIndexLiveDeltaEntries = 0;
@@ -2438,7 +2579,15 @@ public:
                 return false;
             }
 
-            recordsByExtension[std::string(extension)].push_back(recordIdx);
+            auto it = recordsByExtension.find(extension);
+            if (it == recordsByExtension.end()) {
+                it = recordsByExtension.emplace(
+                    std::string(extension),
+                    std::vector<uint32_t>{}
+                ).first;
+            }
+
+            it->second.push_back(recordIdx);
             ++extensionIndexEntryCount;
             return true;
         }
@@ -2588,45 +2737,34 @@ public:
             return base;
         }
 
-        [[nodiscard]] const std::vector<uint32_t>* recordIndicesForFsIndex(uint64_t fsIndex) const {
-            fsIndexLookupScratch.clear();
+        void recordIndicesForFsIndex(
+            uint64_t fsIndex,
+            std::vector<uint32_t>& out
+        ) const {
+            out.clear();
 
             if (fsIndexRefStorage == FsIndexRefStorage::UInt32) {
-                appendFsIndexRefsForLookup(fsIndexRecordRefs32, fsIndex);
+                appendFsIndexRefsForLookup(fsIndexRecordRefs32, fsIndex, out);
                 appendLiveFsIndexRefsForLookup(
                     liveFsIndexRecordRefs32,
                     sortedLiveFsIndexRefCount,
-                    fsIndex
+                    fsIndex,
+                    out
                 );
             } else {
-                appendFsIndexRefsForLookup(fsIndexRecordRefs64, fsIndex);
+                appendFsIndexRefsForLookup(fsIndexRecordRefs64, fsIndex, out);
                 appendLiveFsIndexRefsForLookup(
                     liveFsIndexRecordRefs64,
                     sortedLiveFsIndexRefCount,
-                    fsIndex
+                    fsIndex,
+                    out
                 );
             }
 
-            if (fsIndexLookupScratch.empty()) {
-                return nullptr;
+            if (out.size() > 1) {
+                std::sort(out.begin(), out.end());
+                out.erase(std::unique(out.begin(), out.end()), out.end());
             }
-
-            if (fsIndexLookupScratch.size() > 1) {
-                std::sort(
-                    fsIndexLookupScratch.begin(),
-                    fsIndexLookupScratch.end()
-                );
-
-                fsIndexLookupScratch.erase(
-                    std::unique(
-                        fsIndexLookupScratch.begin(),
-                        fsIndexLookupScratch.end()
-                    ),
-                    fsIndexLookupScratch.end()
-                );
-            }
-
-            return &fsIndexLookupScratch;
         }
     };
 
@@ -2884,6 +3022,11 @@ private:
     };
 
     bool removeDeviceByIndexIdUnlocked(quint64 indexId);
+    std::vector<RecordHandle> performTrigramSearchUnlocked(
+        const std::string& query,
+        SearchOptions options,
+        SearchDiagnostics* diagnostics = nullptr
+    ) const;
     [[nodiscard]] const DeviceIndex* deviceIndexUnlocked(quint64 indexId) const noexcept;
     [[nodiscard]] DeviceIndex* deviceIndexUnlocked(quint64 indexId) noexcept;
     static quint8 fileRecordFlagsFromLiveUpdateOperation(const LiveUpdateOperation& operation);

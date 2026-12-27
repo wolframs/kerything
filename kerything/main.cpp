@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026  Reikooters <https://github.com/Reikooters>
 
+#include <algorithm>
+#include <thread>
+#include <tbb/global_control.h>
+
 #include <QApplication>
 #include <QIcon>
 
@@ -8,6 +12,18 @@
 #include "Version.h"
 
 int main(int argc, char* argv[]) {
+    // Cap oneTBB's global worker arena to avoid spinning up dozens of threads
+    // (and per-thread allocator arenas) for memory-bandwidth-bound sorts/builds.
+    const std::size_t maxTbbThreads = std::clamp<std::size_t>(
+        std::max(1u, std::thread::hardware_concurrency()),
+        1,
+        8
+    );
+    const tbb::global_control tbbParallelismLimit(
+        tbb::global_control::max_allowed_parallelism,
+        maxTbbThreads
+    );
+
     // Qt application object: required for widgets, event processing, and app-wide state.
     QApplication app(argc, argv);
 

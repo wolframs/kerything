@@ -1706,25 +1706,14 @@ namespace {
         trigrams.reserve(literal.size() - 2);
 
         for (std::size_t i = 0; i <= literal.size() - 3; ++i) {
-            const uint32_t trigram = makeTrigram(literal, i);
-
-            trigrams.push_back({
-                trigram,
-                trigramPostingCount(index.trigramRanges, trigram) +
-                trigramPostingCount(index.liveDeltaFlatIndex, trigram) +
-                trigramPostingCount(index.liveDeltaTrigramRecent, trigram)
-            });
+            trigrams.push_back({makeTrigram(literal, i), 0});
         }
 
         std::sort(
             trigrams.begin(),
             trigrams.end(),
             [](const QueryTrigram& lhs, const QueryTrigram& rhs) {
-                if (lhs.trigram != rhs.trigram) {
-                    return lhs.trigram < rhs.trigram;
-                }
-
-                return lhs.postingCount < rhs.postingCount;
+                return lhs.trigram < rhs.trigram;
             }
         );
 
@@ -1771,26 +1760,10 @@ namespace {
             grams.reserve(keyword.size() - 2);
 
             for (std::size_t i = 0; i <= keyword.size() - 3; ++i) {
-                const uint32_t trigram = makeTrigram(keyword, i);
-
-                grams.push_back({
-                    QueryGramKind::Trigram,
-                    trigram,
-                    trigramPostingCount(index.trigramRanges, trigram) +
-                    trigramPostingCount(index.liveDeltaFlatIndex, trigram) +
-                    trigramPostingCount(index.liveDeltaTrigramRecent, trigram)
-                });
+                grams.push_back({QueryGramKind::Trigram, makeTrigram(keyword, i), 0});
             }
         } else if (keyword.size() == 2) {
-            const uint32_t bigram = makeBigram(keyword, 0);
-
-            grams.push_back({
-                QueryGramKind::Bigram,
-                bigram,
-                trigramPostingCount(index.bigramRanges, bigram) +
-                trigramPostingCount(index.liveDeltaBigramFlatIndex, bigram) +
-                trigramPostingCount(index.liveDeltaBigramRecent, bigram)
-            });
+            grams.push_back({QueryGramKind::Bigram, makeBigram(keyword, 0), 0});
         }
 
         std::sort(
@@ -1801,11 +1774,7 @@ namespace {
                     return lhs.kind < rhs.kind;
                 }
 
-                if (lhs.gram != rhs.gram) {
-                    return lhs.gram < rhs.gram;
-                }
-
-                return lhs.postingCount < rhs.postingCount;
+                return lhs.gram < rhs.gram;
             }
         );
 
@@ -2017,6 +1986,21 @@ namespace {
         return !candidates.empty();
     }
 
+    void mergeAppendedSortedRange(
+        std::vector<uint32_t>& target,
+        std::size_t sortedPrefixSize
+    ) {
+        if (sortedPrefixSize >= target.size()) {
+            return;
+        }
+        if (sortedPrefixSize > 0) {
+            const auto mid =
+                target.begin() + static_cast<std::ptrdiff_t>(sortedPrefixSize);
+            std::inplace_merge(target.begin(), mid, target.end());
+            target.erase(std::unique(target.begin(), target.end()), target.end());
+        }
+    }
+
     bool intersectCandidateSetWithTrigram(
         const IndexController::DeviceIndex& index,
         uint32_t trigram,
@@ -2029,93 +2013,51 @@ namespace {
             return false;
         }
 
-        const bool hasLiveDelta =
-            !index.liveDeltaFlatIndex.empty() ||
-            !index.liveDeltaTrigramRecent.empty();
-
-        if (firstTrigram) {
-            candidates.reserve(postingCount);
+        auto populateSortedPostings = [&](std::vector<uint32_t>& dest) {
+            dest.reserve(postingCount);
 
             forEachRecordIdxForTrigram(
                 index.trigramRanges,
                 index.trigramPostings,
                 trigram,
                 [&](uint32_t recordIdx) {
-                    candidates.push_back(recordIdx);
+                    dest.push_back(recordIdx);
                 }
             );
 
-            if (hasLiveDelta) {
-                if (!index.liveDeltaFlatIndex.empty()) {
-                    forEachRecordIdxForTrigram(
-                        index.liveDeltaFlatIndex,
-                        trigram,
-                        [&](uint32_t recordIdx) {
-                            candidates.push_back(recordIdx);
-                        }
-                    );
-                }
-
-                if (!index.liveDeltaTrigramRecent.empty()) {
-                    forEachRecordIdxForTrigram(
-                        index.liveDeltaTrigramRecent,
-                        trigram,
-                        [&](uint32_t recordIdx) {
-                            candidates.push_back(recordIdx);
-                        }
-                    );
-                }
-
-                std::sort(candidates.begin(), candidates.end());
-                candidates.erase(
-                    std::unique(candidates.begin(), candidates.end()),
-                    candidates.end()
+            if (!index.liveDeltaFlatIndex.empty()) {
+                const std::size_t mid = dest.size();
+                forEachRecordIdxForTrigram(
+                    index.liveDeltaFlatIndex,
+                    trigram,
+                    [&](uint32_t recordIdx) {
+                        dest.push_back(recordIdx);
+                    }
                 );
+                mergeAppendedSortedRange(dest, mid);
             }
 
+            if (!index.liveDeltaTrigramRecent.empty()) {
+                const std::size_t mid = dest.size();
+                forEachRecordIdxForTrigram(
+                    index.liveDeltaTrigramRecent,
+                    trigram,
+                    [&](uint32_t recordIdx) {
+                        dest.push_back(recordIdx);
+                    }
+                );
+                mergeAppendedSortedRange(dest, mid);
+            }
+        };
+
+        if (firstTrigram) {
+            populateSortedPostings(candidates);
             firstTrigram = false;
             return !candidates.empty();
         }
 
         std::vector<uint32_t> trigramRecordIndices;
-        trigramRecordIndices.reserve(postingCount);
-
-        forEachRecordIdxForTrigram(
-            index.trigramRanges,
-            index.trigramPostings,
-            trigram,
-            [&](uint32_t recordIdx) {
-                trigramRecordIndices.push_back(recordIdx);
-            }
-        );
-
-        if (hasLiveDelta) {
-            if (!index.liveDeltaFlatIndex.empty()) {
-                forEachRecordIdxForTrigram(
-                    index.liveDeltaFlatIndex,
-                    trigram,
-                    [&](uint32_t recordIdx) {
-                        trigramRecordIndices.push_back(recordIdx);
-                    }
-                );
-            }
-
-            if (!index.liveDeltaTrigramRecent.empty()) {
-                forEachRecordIdxForTrigram(
-                    index.liveDeltaTrigramRecent,
-                    trigram,
-                    [&](uint32_t recordIdx) {
-                        trigramRecordIndices.push_back(recordIdx);
-                    }
-                );
-            }
-
-            std::sort(trigramRecordIndices.begin(), trigramRecordIndices.end());
-            trigramRecordIndices.erase(
-                std::unique(trigramRecordIndices.begin(), trigramRecordIndices.end()),
-                trigramRecordIndices.end()
-            );
-        }
+        populateSortedPostings(trigramRecordIndices);
 
         intersectSortedUniqueCandidates(candidates, trigramRecordIndices);
         return !candidates.empty();
@@ -2133,93 +2075,51 @@ namespace {
             return false;
         }
 
-        const bool hasLiveDelta =
-            !index.liveDeltaBigramFlatIndex.empty() ||
-            !index.liveDeltaBigramRecent.empty();
-
-        if (firstGram) {
-            candidates.reserve(postingCount);
+        auto populateSortedPostings = [&](std::vector<uint32_t>& dest) {
+            dest.reserve(postingCount);
 
             forEachRecordIdxForTrigram(
                 index.bigramRanges,
                 index.bigramPostings,
                 bigram,
                 [&](uint32_t recordIdx) {
-                    candidates.push_back(recordIdx);
+                    dest.push_back(recordIdx);
                 }
             );
 
-            if (hasLiveDelta) {
-                if (!index.liveDeltaBigramFlatIndex.empty()) {
-                    forEachRecordIdxForTrigram(
-                        index.liveDeltaBigramFlatIndex,
-                        bigram,
-                        [&](uint32_t recordIdx) {
-                            candidates.push_back(recordIdx);
-                        }
-                    );
-                }
-
-                if (!index.liveDeltaBigramRecent.empty()) {
-                    forEachRecordIdxForTrigram(
-                        index.liveDeltaBigramRecent,
-                        bigram,
-                        [&](uint32_t recordIdx) {
-                            candidates.push_back(recordIdx);
-                        }
-                    );
-                }
-
-                std::sort(candidates.begin(), candidates.end());
-                candidates.erase(
-                    std::unique(candidates.begin(), candidates.end()),
-                    candidates.end()
+            if (!index.liveDeltaBigramFlatIndex.empty()) {
+                const std::size_t mid = dest.size();
+                forEachRecordIdxForTrigram(
+                    index.liveDeltaBigramFlatIndex,
+                    bigram,
+                    [&](uint32_t recordIdx) {
+                        dest.push_back(recordIdx);
+                    }
                 );
+                mergeAppendedSortedRange(dest, mid);
             }
 
+            if (!index.liveDeltaBigramRecent.empty()) {
+                const std::size_t mid = dest.size();
+                forEachRecordIdxForTrigram(
+                    index.liveDeltaBigramRecent,
+                    bigram,
+                    [&](uint32_t recordIdx) {
+                        dest.push_back(recordIdx);
+                    }
+                );
+                mergeAppendedSortedRange(dest, mid);
+            }
+        };
+
+        if (firstGram) {
+            populateSortedPostings(candidates);
             firstGram = false;
             return !candidates.empty();
         }
 
         std::vector<uint32_t> bigramRecordIndices;
-        bigramRecordIndices.reserve(postingCount);
-
-        forEachRecordIdxForTrigram(
-            index.bigramRanges,
-            index.bigramPostings,
-            bigram,
-            [&](uint32_t recordIdx) {
-                bigramRecordIndices.push_back(recordIdx);
-            }
-        );
-
-        if (hasLiveDelta) {
-            if (!index.liveDeltaBigramFlatIndex.empty()) {
-                forEachRecordIdxForTrigram(
-                    index.liveDeltaBigramFlatIndex,
-                    bigram,
-                    [&](uint32_t recordIdx) {
-                        bigramRecordIndices.push_back(recordIdx);
-                    }
-                );
-            }
-
-            if (!index.liveDeltaBigramRecent.empty()) {
-                forEachRecordIdxForTrigram(
-                    index.liveDeltaBigramRecent,
-                    bigram,
-                    [&](uint32_t recordIdx) {
-                        bigramRecordIndices.push_back(recordIdx);
-                    }
-                );
-            }
-
-            std::sort(bigramRecordIndices.begin(), bigramRecordIndices.end());
-            bigramRecordIndices.erase(
-                std::unique(bigramRecordIndices.begin(), bigramRecordIndices.end()),
-                bigramRecordIndices.end()
-            );
-        }
+        populateSortedPostings(bigramRecordIndices);
 
         intersectSortedUniqueCandidates(candidates, bigramRecordIndices);
         return !candidates.empty();
@@ -3465,6 +3365,7 @@ quint64 IndexController::addDevice(
             deviceIndex.mountPoints = mountPoints;
             deviceIndex.primaryMountPoint = primaryMountPoint;
             deviceIndex.mounts = mounts;
+            deviceIndex.rebuildMountPointBtrfsRootIds();
             deviceIndex.mounted = !mountPoints.isEmpty();
             deviceIndex.isReady = false;
             deviceIndex.staleReasons = IndexStaleReason::None;
@@ -3492,7 +3393,8 @@ quint64 IndexController::addDevice(
             deviceIndex.fsIndexRefStorage = DeviceIndex::FsIndexRefStorage::UInt64;
             deviceIndex.clearFsIndexRefStorage();
             deviceIndex.clearChildRecordIndex();
-            deviceIndex.fsIndexLookupScratch.clear();
+            deviceIndex.preSortedRecordCount = 0;
+            deviceIndex.renamedPreSortedRecords.clear();
             deviceIndex.generation++;
             deviceIndex.lastIndexedTime = 0;
 
@@ -3520,6 +3422,7 @@ quint64 IndexController::addDevice(
     deviceIndex->mountPoints = mountPoints;
     deviceIndex->primaryMountPoint = primaryMountPoint;
     deviceIndex->mounts = mounts;
+    deviceIndex->rebuildMountPointBtrfsRootIds();
     deviceIndex->mounted = !mountPoints.isEmpty();
     deviceIndex->staleReasons = IndexStaleReason::None;
 
@@ -3891,6 +3794,7 @@ bool IndexController::updateDeviceRuntimeStateByDeviceId(
             deviceIndex->mountPoints = mountPoints;
             deviceIndex->primaryMountPoint = primaryMountPoint;
             deviceIndex->mounts = mounts;
+            deviceIndex->rebuildMountPointBtrfsRootIds();
         }
 
 #ifdef KERYTHING_ENABLE_LOGGING
@@ -4082,6 +3986,8 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
         PhaseTimer timer(
             QStringLiteral("live batch #%1 collect pending upserts").arg(liveBatchDebugId)
         );
+
+        std::vector<uint32_t> metadataRecordIndices;
 
         for (const LiveUpdateOperation& operation : *operationsToApply) {
             if (operation.kind == LiveUpdateOperationKind::Upsert) {
@@ -4282,6 +4188,8 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
             10
         );
 
+        std::vector<uint32_t> metadataRecordIndices;
+
         for (const LiveUpdateOperation& operation : *operationsToApply) {
             if (operation.kind == LiveUpdateOperationKind::Upsert) {
                 continue;
@@ -4322,15 +4230,14 @@ IndexController::LiveUpdateApplyResult IndexController::applyLiveUpdateOperation
                         updatedAny = true;
                     }
                 } else {
-                    const std::vector<uint32_t>* recordIndices =
-                        targetIndex->recordIndicesForFsIndex(operation.inode);
+                    targetIndex->recordIndicesForFsIndex(operation.inode, metadataRecordIndices);
 
-                    if (!recordIndices || recordIndices->empty()) {
+                    if (metadataRecordIndices.empty()) {
                         ++result.missingInode;
                         continue;
                     }
 
-                    for (const uint32_t recordIdx : *recordIndices) {
+                    for (const uint32_t recordIdx : metadataRecordIndices) {
                         if (recordIdx >= targetIndex->fileRecords.size() ||
                             targetIndex->isDeletedRecord(recordIdx)) {
                             continue;
@@ -5104,6 +5011,7 @@ bool IndexController::addDeviceFromCoreSnapshot(CoreSnapshot snapshot)
         deviceIndex->mountPoints = snapshot.mountPoints;
         deviceIndex->primaryMountPoint = snapshot.primaryMountPoint;
         deviceIndex->mounts = snapshot.mounts;
+        deviceIndex->rebuildMountPointBtrfsRootIds();
         deviceIndex->mounted = snapshot.mounted;
         deviceIndex->showOfflineResults = snapshot.showOfflineResults;
         deviceIndex->lastIndexedTime = snapshot.lastIndexedTime;
@@ -5126,6 +5034,7 @@ bool IndexController::addDeviceFromCoreSnapshot(CoreSnapshot snapshot)
         indexIdByDevNode_[raw->devNode] = indexId;
 
         raw->buildLowercaseStringPool();
+        raw->detectPreSortedRecordPrefix();
         raw->resolveParentPointers();
         raw->buildTrigramIndexParallel();
         raw->buildBigramIndexParallel();
@@ -5406,7 +5315,6 @@ QString IndexController::memoryStatsText() const
             childRecordOffsetsBytes +
             childRecordRefsBytes +
             liveParentRecordRefsBytes +
-            vectorCapacityBytes(device.fsIndexLookupScratch) +
             extensionVectorStorageBytes;
 
         const quint64 deviceApproxHashPayloadBytes =
@@ -5874,13 +5782,6 @@ QString IndexController::memoryStatsText() const
         out << "        selected storage matches live records: "
             << (fsIndexKeyWidthStats.selectedStorageMatchesLiveRecords ? "true" : "false")
             << '\n';
-        out << "      lookup scratch size/capacity: "
-            << device.fsIndexLookupScratch.size()
-            << '/'
-            << device.fsIndexLookupScratch.capacity()
-            << " => "
-            << formatBytes(vectorCapacityBytes(device.fsIndexLookupScratch))
-            << '\n';
 
         out << "    recordsByExtension entries/buckets: "
             << device.recordsByExtension.size()
@@ -6341,15 +6242,15 @@ bool IndexController::isInodeDirectChildOfParentInode(
         return targetIndex->fileRecords[*recordIdx].parentFsIndex == parentInode;
     }
 
-    const std::vector<uint32_t>* recordIndices =
-        targetIndex->recordIndicesForFsIndex(inode);
+    std::vector<uint32_t> recordIndices;
+    targetIndex->recordIndicesForFsIndex(inode, recordIndices);
 
-    if (!recordIndices || recordIndices->empty()) {
+    if (recordIndices.empty()) {
         return false;
     }
 
     bool sawLiveRecord = false;
-    for (const uint32_t recordIdx : *recordIndices) {
+    for (const uint32_t recordIdx : recordIndices) {
         if (recordIdx >= targetIndex->fileRecords.size() ||
             targetIndex->isDeletedRecord(recordIdx)) {
             continue;
@@ -6369,13 +6270,7 @@ bool IndexController::contains(std::string_view haystack, std::string_view needl
         return true;
     }
 
-    auto it = std::search(haystack.begin(), haystack.end(), needle.begin(), needle.end(),
-        [](char ch1, char ch2) {
-            return ch1 == ch2;
-        }
-    );
-
-    return it != haystack.end();
+    return haystack.find(needle) != std::string_view::npos;
 }
 
 std::string IndexController::normalizeExtensionToken(std::string_view extension)
@@ -7487,14 +7382,10 @@ std::optional<uint32_t> IndexController::findLiveEntryRecord(
     };
 
     if (inode != 0) {
-        const std::vector<uint32_t>* recordIndices =
-            deviceIndex.recordIndicesForFsIndex(inode);
+        std::vector<uint32_t> recordIndices;
+        deviceIndex.recordIndicesForFsIndex(inode, recordIndices);
 
-        if (!recordIndices) {
-            return std::nullopt;
-        }
-
-        for (const uint32_t recordIdx : *recordIndices) {
+        for (const uint32_t recordIdx : recordIndices) {
             if (matches(recordIdx)) {
                 return recordIdx;
             }
@@ -7816,6 +7707,10 @@ bool IndexController::updateRecordIdentityFromLiveUpdateOperation(
     record.parentRecordIdx = parentRecordIdx;
     record.nameOffset = nameOffset;
     record.nameLen = nameLen;
+
+    if (recordIdx < deviceIndex.preSortedRecordCount) {
+        deviceIndex.markRenamedPreSortedRecord(recordIdx);
+    }
 
     if (useNamespaces) {
         deviceIndex.fileRecordNamespaces[recordIdx] = {
@@ -8232,6 +8127,15 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
     SearchOptions options,
     SearchDiagnostics* diagnostics
 ) {
+    std::shared_lock lock(indexMutex_);
+    return performTrigramSearchUnlocked(query, options, diagnostics);
+}
+
+std::vector<IndexController::RecordHandle> IndexController::performTrigramSearchUnlocked(
+    const std::string& query,
+    SearchOptions options,
+    SearchDiagnostics* diagnostics
+) const {
     const auto searchStart = Clock::now();
 
     if (diagnostics) {
@@ -8249,8 +8153,6 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
     std::size_t debugCandidateCountBeforeRefine = 0;
     std::size_t debugRefinementChecks = 0;
     std::size_t debugDevicesSearched = 0;
-
-    std::shared_lock lock(indexMutex_);
 
     /*
      * Search pipeline:
@@ -8483,12 +8385,12 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
             }
 
             if (hasExtensionFilter) {
-                const std::vector<uint32_t> extensionCandidates =
-                    collectExtensionCandidates(*indexPtr, extensionFilter);
+                const std::size_t estimatedExtensionCandidates =
+                    estimateExtensionCandidateCountBeforeDedup(*indexPtr, extensionFilter);
 
                 if (indexPtr->mountPoints.isEmpty()) {
-                    totalSize += extensionCandidates.size();
-                } else if (!indexPtr->usesNamespaceAwareMountExpansion()) {
+                    totalSize += estimatedExtensionCandidates;
+                } else {
                     const std::size_t mountPointCount = static_cast<std::size_t>(
                         std::min<int>(
                             indexPtr->mountPoints.size(),
@@ -8496,11 +8398,7 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
                         )
                     );
 
-                    totalSize += extensionCandidates.size() * mountPointCount;
-                } else {
-                    for (const uint32_t recordIdx : extensionCandidates) {
-                        totalSize += indexPtr->mountedResultMultiplicity(recordIdx);
-                    }
+                    totalSize += estimatedExtensionCandidates * mountPointCount;
                 }
             } else {
                 if (indexPtr->mountPoints.isEmpty()) {
@@ -8628,7 +8526,15 @@ std::vector<IndexController::RecordHandle> IndexController::performTrigramSearch
                 diagnostics
             );
 
+        static constexpr std::size_t CandidateIntersectionEarlyStopThreshold = 2048;
+
         for (const CandidateSource& source : candidateSources) {
+            if (!firstSource &&
+                candidates.size() <= CandidateIntersectionEarlyStopThreshold &&
+                source.estimatedCount > candidates.size() * 16) {
+                break;
+            }
+
             indexedSourcesUsed = true;
 
             if (!intersectCandidateSetWithSource(
@@ -8988,7 +8894,7 @@ IndexController::RegexSearchResult IndexController::performRegexSearchWithError(
 #endif
 
             searchResult.records =
-                performTrigramSearch(
+                performTrigramSearchUnlocked(
                     fastPathQuery,
                     literalOptions,
                     diagnostics
@@ -9321,9 +9227,9 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
     qint64 sortOnlyMs = 0;
 #endif
 
-    static constexpr std::size_t ParallelSortThreshold = 500;
+    static constexpr std::size_t ParallelSortThreshold = 16'384;
 
-    auto handleLess = [](const RecordHandle& a, const RecordHandle& b) {
+    auto handleLess = [](const RecordHandle& a, const RecordHandle& b) noexcept {
         if (a.indexId != b.indexId) {
             return a.indexId < b.indexId;
         }
@@ -9336,44 +9242,6 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
         return a.mountPointIdx < b.mountPointIdx;
     };
 
-#ifdef KERYTHING_ENABLE_LOGGING
-    const auto setupOrderStart = Clock::now();
-#endif
-
-    scratch.resultsOrder.resize(results.size());
-    std::iota(scratch.resultsOrder.begin(), scratch.resultsOrder.end(), uint32_t{0});
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    setupOrderMs = elapsedMsSince(setupOrderStart);
-#endif
-
-    auto& resultsOrder = scratch.resultsOrder;
-
-    auto sortOrderIndices = [&](auto&& comparator) {
-#ifdef KERYTHING_ENABLE_LOGGING
-        const auto sortOnlyStart = Clock::now();
-#endif
-
-        if (resultsOrder.size() >= ParallelSortThreshold) {
-            std::sort(
-                std::execution::par,
-                resultsOrder.begin(),
-                resultsOrder.end(),
-                std::forward<decltype(comparator)>(comparator)
-            );
-        } else {
-            std::sort(
-                resultsOrder.begin(),
-                resultsOrder.end(),
-                std::forward<decltype(comparator)>(comparator)
-            );
-        }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-        sortOnlyMs += elapsedMsSince(sortOnlyStart);
-#endif
-    };
-
     if (column == SearchResultColumn::Name) {
         struct NameKey {
             std::string_view nameKey;
@@ -9384,72 +9252,622 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
         const auto keyBuildStart = Clock::now();
 #endif
 
-        std::vector<NameKey> keys(results.size());
-
         // Keep the backing name pools alive and unchanged until sorting finishes.
         std::shared_lock lock(indexMutex_);
 
-        for (size_t i = 0; i < results.size(); ++i) {
-            const auto& handle = results[i];
-            auto& key = keys[i];
+        const bool descending = (sortOrder != Qt::AscendingOrder);
 
+        auto resolveNameKey = [this](const RecordHandle& handle) noexcept -> NameKey {
             const auto* device = deviceIndexUnlocked(handle.indexId);
             if (!device ||
                 !device->isReady ||
                 static_cast<uint8_t>(device->generation) != handle.generation ||
                 handle.recordIdx >= device->fileRecords.size() ||
                 device->isDeletedRecord(handle.recordIdx)) {
-                continue;
+                return {};
             }
 
             const auto& record = device->fileRecords[handle.recordIdx];
-
             const std::size_t offset = record.nameOffset;
             if (offset > device->stringPool.size() ||
                 record.nameLen > device->stringPool.size() - offset) {
-                continue;
+                return {};
             }
 
-            key.nameKey = device->lowercaseRecordName(record, handle.recordIdx);
-            key.valid = true;
+            return {device->lowercaseRecordName(record, handle.recordIdx), true};
+        };
+
+        // Invariant from detectPreSortedRecordPrefix()/sortByNameAscendingParallel():
+        // every non-deleted recordIdx < preSortedRecordCount not listed in
+        // renamedPreSortedRecords has a valid nameOffset/nameLen inside stringPool,
+        // so we can validate membership without touching fileRecords[].
+        auto isPreSortedBaseValid = [](const DeviceIndex* device, const RecordHandle& handle) noexcept -> bool {
+            return device &&
+                   device->isReady &&
+                   static_cast<uint8_t>(device->generation) == handle.generation &&
+                   handle.recordIdx < device->preSortedRecordCount &&
+                   handle.recordIdx < device->fileRecords.size() &&
+                   !device->isDeletedRecord(handle.recordIdx);
+        };
+
+        auto resolvePreSortedNameKey = [](const DeviceIndex* device, const RecordHandle& handle) noexcept -> NameKey {
+            const auto& record = device->fileRecords[handle.recordIdx];
+            return {device->lowercaseRecordName(record, handle.recordIdx), true};
+        };
+
+        auto isPreSortedValidHandle = [&](const DeviceIndex* device, const RecordHandle& handle) noexcept -> bool {
+            if (!isPreSortedBaseValid(device, handle)) {
+                return false;
+            }
+            const auto& renamed = device->renamedPreSortedRecords;
+            return renamed.empty() ||
+                   !std::binary_search(renamed.begin(), renamed.end(), handle.recordIdx);
+        };
+
+        auto nameEntryLess = [&](
+            const NameKey& aKey,
+            const RecordHandle& aHandle,
+            const NameKey& bKey,
+            const RecordHandle& bHandle
+        ) noexcept -> bool {
+            if (aKey.valid != bKey.valid) {
+                return aKey.valid;
+            }
+
+            if (aKey.nameKey != bKey.nameKey) {
+                return descending ? (bKey.nameKey < aKey.nameKey) : (aKey.nameKey < bKey.nameKey);
+            }
+
+            return descending
+                ? handleLess(bHandle, aHandle)
+                : handleLess(aHandle, bHandle);
+        };
+
+        // Fast path 1: single-device contiguous pre-sorted prefix (+ optional small tail),
+        // which covers every single-device search result and Name Asc/Desc toggle.
+        {
+            const DeviceIndex* firstDevice = deviceIndexUnlocked(results[0].indexId);
+            if (firstDevice && firstDevice->preSortedRecordCount > 0 &&
+                isPreSortedValidHandle(firstDevice, results[0])) {
+                const uint16_t devIndexId = results[0].indexId;
+                int dir = 0; // +1 ascending, -1 descending
+                std::size_t prefixLen = 1;
+
+                while (prefixLen < results.size()) {
+                    const RecordHandle& h = results[prefixLen];
+                    if (h.indexId != devIndexId || !isPreSortedValidHandle(firstDevice, h)) {
+                        break;
+                    }
+                    const RecordHandle& prev = results[prefixLen - 1];
+                    if (dir >= 0 && handleLess(prev, h)) {
+                        dir = 1;
+                    } else if (dir <= 0 && handleLess(h, prev)) {
+                        dir = -1;
+                    } else {
+                        break;
+                    }
+                    ++prefixLen;
+                }
+
+                if (prefixLen == results.size()) {
+                    const bool isAlreadyDescending = (dir == -1);
+                    if (isAlreadyDescending != descending) {
+                        std::reverse(results.begin(), results.end());
+                    }
+                    return results;
+                }
+
+                const std::size_t tailLen = results.size() - prefixLen;
+                if (prefixLen >= 64 && tailLen <= results.size() / 4) {
+                    struct TailEntry {
+                        NameKey key;
+                        RecordHandle handle;
+                    };
+
+                    std::vector<TailEntry> tail;
+                    tail.reserve(tailLen);
+                    for (std::size_t i = prefixLen; i < results.size(); ++i) {
+                        tail.push_back({resolveNameKey(results[i]), results[i]});
+                    }
+
+                    auto tailCmp = [&](const TailEntry& a, const TailEntry& b) noexcept {
+                        return nameEntryLess(a.key, a.handle, b.key, b.handle);
+                    };
+
+                    if (tail.size() >= ParallelSortThreshold) {
+                        std::sort(std::execution::par, tail.begin(), tail.end(), tailCmp);
+                    } else {
+                        std::sort(tail.begin(), tail.end(), tailCmp);
+                    }
+
+                    const bool prefixIsDescending = (dir == -1);
+                    if (prefixIsDescending != descending) {
+                        std::reverse(
+                            results.begin(),
+                            results.begin() + static_cast<std::ptrdiff_t>(prefixLen)
+                        );
+                    }
+
+                    std::vector<RecordHandle> merged;
+                    merged.reserve(results.size());
+
+                    auto prefixBegin = results.begin();
+                    auto prefixEnd = results.begin() + static_cast<std::ptrdiff_t>(prefixLen);
+
+                    if (tail.size() * 16 < prefixLen) {
+                        // Galloping merge via binary search: touches O(tail * log(prefix))
+                        // name comparisons instead of scanning all prefix names.
+                        auto cur = prefixBegin;
+                        for (const TailEntry& t : tail) {
+                            auto pos = std::lower_bound(
+                                cur,
+                                prefixEnd,
+                                t,
+                                [&](const RecordHandle& prefixHandle, const TailEntry& target) noexcept {
+                                    return nameEntryLess(
+                                        resolveNameKey(prefixHandle),
+                                        prefixHandle,
+                                        target.key,
+                                        target.handle
+                                    );
+                                }
+                            );
+                            merged.insert(merged.end(), cur, pos);
+                            merged.push_back(t.handle);
+                            cur = pos;
+                        }
+                        merged.insert(merged.end(), cur, prefixEnd);
+                    } else {
+                        auto curA = prefixBegin;
+                        auto curB = tail.begin();
+                        NameKey keyA = resolveNameKey(*curA);
+
+                        while (curA != prefixEnd && curB != tail.end()) {
+                            if (nameEntryLess(keyA, *curA, curB->key, curB->handle)) {
+                                merged.push_back(*curA);
+                                ++curA;
+                                if (curA != prefixEnd) {
+                                    keyA = resolveNameKey(*curA);
+                                }
+                            } else {
+                                merged.push_back(curB->handle);
+                                ++curB;
+                            }
+                        }
+                        merged.insert(merged.end(), curA, prefixEnd);
+                        for (; curB != tail.end(); ++curB) {
+                            merged.push_back(curB->handle);
+                        }
+                    }
+
+                    return merged;
+                }
+            }
+        }
+
+        // Fast path 2: multi-device (or scattered-override) pre-sorted runs + small unsorted tail.
+        {
+            static constexpr std::size_t MaxPreSortedRuns = 16;
+
+            struct PreSortedRun {
+                uint16_t indexId = 0;
+                const DeviceIndex* device = nullptr;
+                int direction = 0; // +1 asc, -1 desc
+                RecordHandle lastHandle{};
+                // Cursor into sorted device->renamedPreSortedRecords for O(1) amortized override checks.
+                std::size_t renamedCursor = 0;
+                bool renamedCursorValid = true;
+                std::vector<RecordHandle> handles;
+            };
+
+            auto isRenamedWithCursor = [](PreSortedRun& run, uint32_t recordIdx) noexcept -> bool {
+                const auto& renamed = run.device->renamedPreSortedRecords;
+                if (renamed.empty()) {
+                    return false;
+                }
+                if (run.direction >= 0 && run.renamedCursorValid) {
+                    while (run.renamedCursor < renamed.size() && renamed[run.renamedCursor] < recordIdx) {
+                        ++run.renamedCursor;
+                    }
+                    return run.renamedCursor < renamed.size() && renamed[run.renamedCursor] == recordIdx;
+                }
+                return std::binary_search(renamed.begin(), renamed.end(), recordIdx);
+            };
+
+            std::vector<PreSortedRun> runs;
+            runs.reserve(8);
+            std::vector<RecordHandle> unsortedTail;
+            const std::size_t maxUnsortedTail = results.size() / 4;
+            bool fastPathViable = true;
+
+            for (const RecordHandle& h : results) {
+                PreSortedRun* targetRun = nullptr;
+                for (PreSortedRun& r : runs) {
+                    if (r.indexId == h.indexId) {
+                        targetRun = &r;
+                        break;
+                    }
+                }
+
+                if (targetRun) {
+                    if (isPreSortedBaseValid(targetRun->device, h)) {
+                        const bool isAscNext = targetRun->direction >= 0 && handleLess(targetRun->lastHandle, h);
+                        const bool isDescNext = !isAscNext && targetRun->direction <= 0 && handleLess(h, targetRun->lastHandle);
+                        if ((isAscNext || isDescNext) && !isRenamedWithCursor(*targetRun, h.recordIdx)) {
+                            if (isDescNext && targetRun->direction == 0) {
+                                targetRun->renamedCursorValid = false;
+                            }
+                            targetRun->direction = isAscNext ? 1 : -1;
+                            targetRun->lastHandle = h;
+                            targetRun->handles.push_back(h);
+                            continue;
+                        }
+                    }
+                } else if (runs.size() < MaxPreSortedRuns) {
+                    const DeviceIndex* dev = deviceIndexUnlocked(h.indexId);
+                    if (dev && dev->preSortedRecordCount > 0 && isPreSortedValidHandle(dev, h)) {
+                        PreSortedRun newRun;
+                        newRun.indexId = h.indexId;
+                        newRun.device = dev;
+                        newRun.direction = 0;
+                        newRun.lastHandle = h;
+                        if (runs.empty()) {
+                            newRun.handles.reserve(results.size());
+                        }
+                        if (!dev->renamedPreSortedRecords.empty()) {
+                            newRun.renamedCursor = static_cast<std::size_t>(
+                                std::lower_bound(
+                                    dev->renamedPreSortedRecords.begin(),
+                                    dev->renamedPreSortedRecords.end(),
+                                    h.recordIdx
+                                ) - dev->renamedPreSortedRecords.begin()
+                            );
+                        }
+                        newRun.handles.push_back(h);
+                        runs.push_back(std::move(newRun));
+                        continue;
+                    }
+                }
+
+                unsortedTail.push_back(h);
+                if (unsortedTail.size() > maxUnsortedTail) {
+                    fastPathViable = false;
+                    break;
+                }
+            }
+
+            if (fastPathViable && !runs.empty()) {
+                for (PreSortedRun& r : runs) {
+                    const bool runIsDesc = (r.direction == -1);
+                    if (runIsDesc != descending) {
+                        std::reverse(r.handles.begin(), r.handles.end());
+                    }
+                }
+
+                struct SortedRun {
+                    const DeviceIndex* singleDevice = nullptr;
+                    std::vector<RecordHandle> handles;
+                    std::vector<NameKey> precomputedKeys;
+                };
+
+                std::vector<SortedRun> allRuns;
+                allRuns.reserve(runs.size() + (unsortedTail.empty() ? 0 : 1));
+                for (PreSortedRun& r : runs) {
+                    SortedRun sr;
+                    sr.singleDevice = r.device;
+                    sr.handles = std::move(r.handles);
+                    allRuns.push_back(std::move(sr));
+                }
+
+                if (!unsortedTail.empty()) {
+                    struct TailEntry {
+                        NameKey key;
+                        RecordHandle handle;
+                    };
+                    std::vector<TailEntry> tailEntries;
+                    tailEntries.reserve(unsortedTail.size());
+                    for (const RecordHandle& h : unsortedTail) {
+                        tailEntries.push_back({resolveNameKey(h), h});
+                    }
+                    auto tailCmp = [&](const TailEntry& a, const TailEntry& b) noexcept {
+                        return nameEntryLess(a.key, a.handle, b.key, b.handle);
+                    };
+                    if (tailEntries.size() >= ParallelSortThreshold) {
+                        std::sort(std::execution::par, tailEntries.begin(), tailEntries.end(), tailCmp);
+                    } else {
+                        std::sort(tailEntries.begin(), tailEntries.end(), tailCmp);
+                    }
+                    SortedRun tailRun;
+                    tailRun.handles.reserve(tailEntries.size());
+                    tailRun.precomputedKeys.reserve(tailEntries.size());
+                    for (const TailEntry& t : tailEntries) {
+                        tailRun.handles.push_back(t.handle);
+                        tailRun.precomputedKeys.push_back(t.key);
+                    }
+                    allRuns.push_back(std::move(tailRun));
+                }
+
+                if (allRuns.size() == 1) {
+                    return std::move(allRuns[0].handles);
+                }
+
+                auto keyAt = [&](const SortedRun& run, std::size_t idx) noexcept -> NameKey {
+                    if (!run.precomputedKeys.empty()) {
+                        return run.precomputedKeys[idx];
+                    }
+                    if (run.singleDevice) {
+                        return resolvePreSortedNameKey(run.singleDevice, run.handles[idx]);
+                    }
+                    return resolveNameKey(run.handles[idx]);
+                };
+
+                if (allRuns.size() == 2) {
+                    const std::size_t bigIdx = allRuns[0].handles.size() >= allRuns[1].handles.size() ? 0 : 1;
+                    const std::size_t smallIdx = 1 - bigIdx;
+                    const SortedRun& bigRun = allRuns[bigIdx];
+                    const SortedRun& smallRun = allRuns[smallIdx];
+                    const auto& big = bigRun.handles;
+                    const auto& small = smallRun.handles;
+
+                    auto mergeRange = [&](
+                        std::size_t bi,
+                        std::size_t bEnd,
+                        std::size_t si,
+                        std::size_t sEnd,
+                        RecordHandle* out
+                    ) {
+                        while (bi < bEnd && si < sEnd) {
+                            const std::size_t remBig = bEnd - bi;
+                            const std::size_t remSmall = sEnd - si;
+                            const RecordHandle& sHandle = small[si];
+                            const NameKey sKey = keyAt(smallRun, si);
+
+                            if (remBig > remSmall * 4) {
+                                // Galloping (exponential) search skips runs of `big` without
+                                // touching fileRecords/stringPool for skipped elements.
+                                if (!nameEntryLess(keyAt(bigRun, bi), big[bi], sKey, sHandle)) {
+                                    *out++ = sHandle;
+                                    ++si;
+                                    continue;
+                                }
+
+                                std::size_t low = bi + 1;
+                                std::size_t step = 2;
+                                std::size_t high = bi + step;
+                                while (high < bEnd &&
+                                       nameEntryLess(keyAt(bigRun, high), big[high], sKey, sHandle)) {
+                                    low = high + 1;
+                                    step <<= 1;
+                                    high = (step < bEnd - bi) ? (bi + step) : bEnd;
+                                }
+                                if (high > bEnd) {
+                                    high = bEnd;
+                                }
+
+                                while (low < high) {
+                                    const std::size_t mid = low + ((high - low) >> 1);
+                                    if (nameEntryLess(keyAt(bigRun, mid), big[mid], sKey, sHandle)) {
+                                        low = mid + 1;
+                                    } else {
+                                        high = mid;
+                                    }
+                                }
+
+                                std::copy(big.data() + bi, big.data() + low, out);
+                                out += (low - bi);
+                                bi = low;
+                                *out++ = sHandle;
+                                ++si;
+                            } else {
+                                NameKey bKey = keyAt(bigRun, bi);
+                                NameKey curSKey = sKey;
+                                while (bi < bEnd && si < sEnd) {
+                                    if (nameEntryLess(bKey, big[bi], curSKey, small[si])) {
+                                        *out++ = big[bi++];
+                                        if (bi < bEnd) {
+                                            bKey = keyAt(bigRun, bi);
+                                        }
+                                    } else {
+                                        *out++ = small[si++];
+                                        if (si < sEnd) {
+                                            curSKey = keyAt(smallRun, si);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if (bi < bEnd) {
+                            std::copy(big.data() + bi, big.data() + bEnd, out);
+                        } else if (si < sEnd) {
+                            std::copy(small.data() + si, small.data() + sEnd, out);
+                        }
+                    };
+
+                    std::vector<RecordHandle> merged(results.size());
+
+                    if (big.size() >= ParallelSortThreshold) {
+                        constexpr std::size_t NumChunks = 16;
+                        std::array<std::size_t, NumChunks + 1> bigSplits{};
+                        std::array<std::size_t, NumChunks + 1> smallSplits{};
+                        bigSplits[NumChunks] = big.size();
+                        smallSplits[NumChunks] = small.size();
+
+                        for (std::size_t c = 1; c < NumChunks; ++c) {
+                            const std::size_t bIdx = (big.size() * c) / NumChunks;
+                            bigSplits[c] = bIdx;
+                            const RecordHandle& pivot = big[bIdx];
+                            const NameKey pivotKey = keyAt(bigRun, bIdx);
+
+                            std::size_t lo = smallSplits[c - 1];
+                            std::size_t hi = small.size();
+                            while (lo < hi) {
+                                const std::size_t mid = lo + ((hi - lo) >> 1);
+                                if (nameEntryLess(keyAt(smallRun, mid), small[mid], pivotKey, pivot)) {
+                                    lo = mid + 1;
+                                } else {
+                                    hi = mid;
+                                }
+                            }
+                            smallSplits[c] = lo;
+                        }
+
+                        std::array<std::size_t, NumChunks> chunkIds{};
+                        std::iota(chunkIds.begin(), chunkIds.end(), std::size_t{0});
+
+                        std::for_each(
+                            std::execution::par,
+                            chunkIds.begin(),
+                            chunkIds.end(),
+                            [&](std::size_t c) {
+                                mergeRange(
+                                    bigSplits[c],
+                                    bigSplits[c + 1],
+                                    smallSplits[c],
+                                    smallSplits[c + 1],
+                                    merged.data() + bigSplits[c] + smallSplits[c]
+                                );
+                            }
+                        );
+                    } else {
+                        mergeRange(0, big.size(), 0, small.size(), merged.data());
+                    }
+
+                    return merged;
+                }
+
+                struct RunCursor {
+                    const SortedRun* run = nullptr;
+                    std::size_t idx = 0;
+                    std::size_t end = 0;
+                    NameKey headKey;
+                };
+
+                std::vector<RunCursor> cursors;
+                cursors.reserve(allRuns.size());
+                for (const SortedRun& run : allRuns) {
+                    if (!run.handles.empty()) {
+                        cursors.push_back({
+                            &run,
+                            0,
+                            run.handles.size(),
+                            keyAt(run, 0)
+                        });
+                    }
+                }
+
+                std::vector<RecordHandle> merged;
+                merged.reserve(results.size());
+
+                while (cursors.size() > 1) {
+                    std::size_t bestIdx = 0;
+                    for (std::size_t i = 1; i < cursors.size(); ++i) {
+                        if (nameEntryLess(
+                                cursors[i].headKey,
+                                cursors[i].run->handles[cursors[i].idx],
+                                cursors[bestIdx].headKey,
+                                cursors[bestIdx].run->handles[cursors[bestIdx].idx]
+                            )) {
+                            bestIdx = i;
+                        }
+                    }
+
+                    RunCursor& best = cursors[bestIdx];
+                    merged.push_back(best.run->handles[best.idx]);
+                    ++best.idx;
+                    if (best.idx == best.end) {
+                        cursors[bestIdx] = cursors.back();
+                        cursors.pop_back();
+                    } else {
+                        best.headKey = keyAt(*best.run, best.idx);
+                    }
+                }
+
+                if (!cursors.empty()) {
+                    const RunCursor& last = cursors[0];
+                    merged.insert(
+                        merged.end(),
+                        last.run->handles.begin() + static_cast<std::ptrdiff_t>(last.idx),
+                        last.run->handles.end()
+                    );
+                }
+
+                return merged;
+            }
+        }
+
+        // General fallback (e.g., results previously sorted by Size/Date/Path):
+        // sort compact 4-byte indices to minimize swap bandwidth during parallel sort.
+        std::vector<NameKey> keys(results.size());
+        for (std::size_t i = 0; i < results.size(); ++i) {
+            keys[i] = resolveNameKey(results[i]);
         }
 
 #ifdef KERYTHING_ENABLE_LOGGING
         keyBuildMs = elapsedMsSince(keyBuildStart);
+        const auto sortOnlyStart = Clock::now();
 #endif
 
-        const bool descending = (sortOrder != Qt::AscendingOrder);
+        scratch.resultsOrder.resize(results.size());
+        std::iota(scratch.resultsOrder.begin(), scratch.resultsOrder.end(), uint32_t{0});
+        auto& resultsOrder = scratch.resultsOrder;
 
-        sortOrderIndices([&](uint32_t lhs, uint32_t rhs) {
-            const auto& a = keys[lhs];
-            const auto& b = keys[rhs];
-
-            if (a.valid != b.valid) {
-                return a.valid;
-            }
-
-            if (a.nameKey != b.nameKey) {
-                return descending ? (b.nameKey < a.nameKey) : (a.nameKey < b.nameKey);
-            }
-
-            return descending
-                ? handleLess(results[rhs], results[lhs])
-                : handleLess(results[lhs], results[rhs]);
-        });
-    } else if (column == SearchResultColumn::Path) {
-        struct PathKey {
-            std::string pathKey;
-            bool valid = false;
+        auto indexCmp = [&](uint32_t lhs, uint32_t rhs) noexcept {
+            return nameEntryLess(keys[lhs], results[lhs], keys[rhs], results[rhs]);
         };
 
-        std::vector<PathKey> keys(results.size());
+        if (resultsOrder.size() >= ParallelSortThreshold) {
+            std::sort(std::execution::par, resultsOrder.begin(), resultsOrder.end(), indexCmp);
+        } else {
+            std::sort(resultsOrder.begin(), resultsOrder.end(), indexCmp);
+        }
+
+#ifdef KERYTHING_ENABLE_LOGGING
+        sortOnlyMs = elapsedMsSince(sortOnlyStart);
+        const auto applyStart = Clock::now();
+#endif
+
+        scratch.sortedResults.resize(results.size());
+        for (std::size_t i = 0; i < resultsOrder.size(); ++i) {
+            scratch.sortedResults[i] = results[resultsOrder[i]];
+        }
+        results.swap(scratch.sortedResults);
+        std::vector<RecordHandle>{}.swap(scratch.sortedResults);
+
+#ifdef KERYTHING_ENABLE_LOGGING
+        std::cerr << "sortSearchResults"
+                  << " results=" << results.size()
+                  << " column=" << column
+                  << " setupOrderMs=" << setupOrderMs
+                  << " keyBuildMs=" << keyBuildMs
+                  << " sortOnlyMs=" << sortOnlyMs
+                  << " applyOrderMs=" << elapsedMsSince(applyStart)
+                  << " totalMs=" << elapsedMsSince(sortStart)
+                  << "\n";
+#endif
+
+        return results;
+    } else if (column == SearchResultColumn::Path) {
+        static constexpr uint32_t InvalidPathId = std::numeric_limits<uint32_t>::max();
+
+        struct PathSortEntry {
+            uint32_t pathId = InvalidPathId;
+            RecordHandle handle;
+        };
+
+        std::vector<std::string> uniquePaths;
+        std::unordered_map<uint64_t, uint32_t> pathIdByParent;
+        std::vector<PathSortEntry> entries;
+        entries.resize(results.size());
 
         {
             std::shared_lock lock(indexMutex_);
 
-            for (size_t i = 0; i < results.size(); ++i) {
-                const auto& handle = results[i];
-                auto& key = keys[i];
+            pathIdByParent.reserve(std::min<std::size_t>(results.size() / 4 + 64, 262'144));
+            uniquePaths.reserve(std::min<std::size_t>(results.size() / 4 + 64, 262'144));
+
+            for (std::size_t i = 0; i < results.size(); ++i) {
+                const RecordHandle& handle = results[i];
+                entries[i].handle = handle;
 
                 const auto* device = deviceIndexUnlocked(handle.indexId);
                 if (!device ||
@@ -9457,59 +9875,127 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
                     static_cast<uint8_t>(device->generation) != handle.generation ||
                     handle.recordIdx >= device->fileRecords.size() ||
                     device->isDeletedRecord(handle.recordIdx)) {
+                    entries[i].pathId = InvalidPathId;
                     continue;
                 }
 
                 const auto& record = device->fileRecords[handle.recordIdx];
-                const auto parentPath = device->getFullPath(record.parentRecordIdx);
-                if (!parentPath) {
+                const uint64_t cacheKey =
+                    (static_cast<uint64_t>(handle.indexId) << 40) |
+                    (static_cast<uint64_t>(handle.mountPointIdx) << 32) |
+                    static_cast<uint64_t>(record.parentRecordIdx);
+
+                const auto cacheIt = pathIdByParent.find(cacheKey);
+                if (cacheIt != pathIdByParent.end()) {
+                    entries[i].pathId = cacheIt->second;
                     continue;
                 }
 
+                const auto parentPath = device->getFullPath(record.parentRecordIdx);
+                if (!parentPath) {
+                    pathIdByParent.emplace(cacheKey, InvalidPathId);
+                    entries[i].pathId = InvalidPathId;
+                    continue;
+                }
+
+                std::string resolvedPath;
                 if (handle.mountPointIdx != RecordHandle::NoMountPoint &&
                     handle.mountPointIdx < static_cast<uint8_t>(device->mountPoints.size())) {
-                    key.pathKey = device->mountedPathForMountPointIndex(
+                    resolvedPath = device->mountedPathForMountPointIndex(
                         static_cast<int>(handle.mountPointIdx),
                         *parentPath
                     ).toStdString();
                 } else {
-                    key.pathKey = *parentPath;
+                    resolvedPath = *parentPath;
                 }
 
-                key.valid = true;
+                const uint32_t newPathId = static_cast<uint32_t>(uniquePaths.size());
+                uniquePaths.push_back(std::move(resolvedPath));
+                pathIdByParent.emplace(cacheKey, newPathId);
+                entries[i].pathId = newPathId;
+            }
+        }
+
+        // Rank unique parent paths once so sorting compares 32-bit ranks instead of strings.
+        if (!uniquePaths.empty()) {
+            std::vector<uint32_t> pathOrder(uniquePaths.size());
+            std::iota(pathOrder.begin(), pathOrder.end(), uint32_t{0});
+
+            auto uniquePathLess = [&](uint32_t lhs, uint32_t rhs) {
+                return uniquePaths[lhs] < uniquePaths[rhs];
+            };
+
+            if (pathOrder.size() >= ParallelSortThreshold) {
+                std::sort(std::execution::par, pathOrder.begin(), pathOrder.end(), uniquePathLess);
+            } else {
+                std::sort(pathOrder.begin(), pathOrder.end(), uniquePathLess);
+            }
+
+            std::vector<uint32_t> rankByPathId(uniquePaths.size(), 0);
+            uint32_t currentRank = 0;
+            rankByPathId[pathOrder[0]] = 0;
+            for (std::size_t i = 1; i < pathOrder.size(); ++i) {
+                if (uniquePaths[pathOrder[i - 1]] != uniquePaths[pathOrder[i]]) {
+                    ++currentRank;
+                }
+                rankByPathId[pathOrder[i]] = currentRank;
+            }
+
+            for (PathSortEntry& entry : entries) {
+                if (entry.pathId != InvalidPathId) {
+                    entry.pathId = rankByPathId[entry.pathId];
+                }
             }
         }
 
         const bool descending = (sortOrder != Qt::AscendingOrder);
 
-        sortOrderIndices([&](uint32_t lhs, uint32_t rhs) {
-            const auto& a = keys[lhs];
-            const auto& b = keys[rhs];
+        auto entryCmp = [&](const PathSortEntry& a, const PathSortEntry& b) noexcept {
+            const bool aValid = (a.pathId != InvalidPathId);
+            const bool bValid = (b.pathId != InvalidPathId);
 
-            if (a.valid != b.valid) {
-                return a.valid;
+            if (aValid != bValid) {
+                return aValid;
             }
 
-            if (a.pathKey != b.pathKey) {
-                return descending ? (b.pathKey < a.pathKey) : (a.pathKey < b.pathKey);
+            if (a.pathId != b.pathId) {
+                return descending ? (b.pathId < a.pathId) : (a.pathId < b.pathId);
             }
 
             return descending
-                ? handleLess(results[rhs], results[lhs])
-                : handleLess(results[lhs], results[rhs]);
-        });
+                ? handleLess(b.handle, a.handle)
+                : handleLess(a.handle, b.handle);
+        };
+
+        if (entries.size() >= ParallelSortThreshold) {
+            std::sort(std::execution::par, entries.begin(), entries.end(), entryCmp);
+        } else {
+            std::sort(entries.begin(), entries.end(), entryCmp);
+        }
+
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            results[i] = entries[i].handle;
+        }
+
+        return results;
     } else if (column == SearchResultColumn::Size ||
                column == SearchResultColumn::DateModified) {
-        scratch.numericKeys.clear();
-        scratch.numericKeys.resize(results.size());
+        struct NumericSortEntry {
+            quint64 key = 0;
+            RecordHandle handle;
+        };
 
-        auto& numericKeys = scratch.numericKeys;
+        std::vector<NumericSortEntry> entries;
+        entries.resize(results.size());
 
         {
             std::shared_lock lock(indexMutex_);
 
-            for (size_t i = 0; i < results.size(); ++i) {
-                const auto& handle = results[i];
+            const bool sortBySize = (column == SearchResultColumn::Size);
+
+            for (std::size_t i = 0; i < results.size(); ++i) {
+                const RecordHandle& handle = results[i];
+                entries[i].handle = handle;
 
                 const auto* device = deviceIndexUnlocked(handle.indexId);
                 if (!device ||
@@ -9517,69 +10003,43 @@ std::vector<IndexController::RecordHandle> IndexController::sortSearchResults(
                     static_cast<uint8_t>(device->generation) != handle.generation ||
                     handle.recordIdx >= device->fileRecords.size() ||
                     device->isDeletedRecord(handle.recordIdx)) {
+                    entries[i].key = 0;
                     continue;
                 }
 
                 const auto& record = device->fileRecords[handle.recordIdx];
-                numericKeys[i] = column == SearchResultColumn::Size
-                    ? record.size
-                    : record.modificationTime;
+                entries[i].key = sortBySize ? record.size : record.modificationTime;
             }
         }
 
-        auto lessByIndex = [&](uint32_t lhs, uint32_t rhs) {
-            const auto aKey = numericKeys[lhs];
-            const auto bKey = numericKeys[rhs];
+        const bool ascending = (sortOrder == Qt::AscendingOrder);
 
-            if (aKey != bKey) {
-                return sortOrder == Qt::AscendingOrder
-                    ? aKey < bKey
-                    : aKey > bKey;
+        auto entryCmp = [ascending, &handleLess](
+            const NumericSortEntry& a,
+            const NumericSortEntry& b
+        ) noexcept {
+            if (a.key != b.key) {
+                return ascending ? (a.key < b.key) : (a.key > b.key);
             }
 
-            return handleLess(results[lhs], results[rhs]);
+            return handleLess(a.handle, b.handle);
         };
 
-        sortOrderIndices(lessByIndex);
+        if (entries.size() >= ParallelSortThreshold) {
+            std::sort(std::execution::par, entries.begin(), entries.end(), entryCmp);
+        } else {
+            std::sort(entries.begin(), entries.end(), entryCmp);
+        }
+
+        for (std::size_t i = 0; i < entries.size(); ++i) {
+            results[i] = entries[i].handle;
+        }
+
+        scratch.clearAndRelease();
+        return results;
     } else {
         return results;
     }
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    const auto applyStart = Clock::now();
-#endif
-
-    scratch.sortedResults.resize(results.size());
-
-    for (std::size_t i = 0; i < resultsOrder.size(); ++i) {
-        scratch.sortedResults[i] = std::move(results[resultsOrder[i]]);
-    }
-
-    results.swap(scratch.sortedResults);
-
-    // After the swap, scratch.sortedResults owns the old unsorted result buffer.
-    // Release it so we keep the fast linear gather path without retaining a
-    // second full RecordHandle vector between sorts.
-    std::vector<RecordHandle>{}.swap(scratch.sortedResults);
-
-    // Numeric sort keys are only needed while sorting by size/date. Release them
-    // after the sorted order has been applied so sorting by date does not retain
-    // another full-result-sized scratch buffer.
-    std::vector<quint64>{}.swap(scratch.numericKeys);
-
-#ifdef KERYTHING_ENABLE_LOGGING
-    std::cerr << "sortSearchResults"
-              << " results=" << results.size()
-              << " column=" << column
-              << " setupOrderMs=" << setupOrderMs
-              << " keyBuildMs=" << keyBuildMs
-              << " sortOnlyMs=" << sortOnlyMs
-              << " applyOrderMs=" << elapsedMsSince(applyStart)
-              << " totalMs=" << elapsedMsSince(sortStart)
-              << "\n";
-#endif
-
-    return results;
 }
 
 void IndexController::resolveParentPointersByRequestId(quint32 requestId) {
