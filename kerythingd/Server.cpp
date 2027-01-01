@@ -789,6 +789,9 @@ void Server::broadcastKnownDevices(const std::vector<BlockDevice>& devices)
         0,
         Protocol::makeKnownDevicesPayload(devices)
     );
+    if (frame.isEmpty()) {
+        return;
+    }
 
     const auto clientsSnapshot = clients_;
     for (ClientConnection* client : clientsSnapshot) {
@@ -819,6 +822,9 @@ void Server::broadcastLiveUpdateBatch(
                 0,
                 Protocol::makeLiveUpdateBatchPayload(deviceId, mountPoint, events)
             );
+            if (frame.isEmpty()) {
+                return;
+            }
         }
         client->sendRawFrame(frame);
     }
@@ -838,6 +844,9 @@ void Server::broadcastLiveUpdateStatusChanged(
         0,
         Protocol::makeLiveUpdateStatusChangedPayload(deviceId, status, reason)
     );
+    if (frame.isEmpty()) {
+        return;
+    }
 
     const auto clientsSnapshot = clients_;
     for (ClientConnection* client : clientsSnapshot) {
@@ -868,6 +877,9 @@ void Server::broadcastLiveUpdateOperationBatch(
                 0,
                 Protocol::makeLiveUpdateOperationBatchPayload(deviceId, mountPoint, operations)
             );
+            if (frame.isEmpty()) {
+                return;
+            }
         }
         client->sendRawFrame(frame);
     }

@@ -4146,6 +4146,7 @@ bool IndexController::updateDeviceRuntimeStateByDeviceId(
             deviceIndex->primaryMountPoint = primaryMountPoint;
             deviceIndex->mounts = mounts;
             deviceIndex->rebuildMountPointBtrfsRootIds();
+            ++deviceIndex->pathMutationGeneration;
         }
 
 #ifdef KERYTHING_ENABLE_LOGGING

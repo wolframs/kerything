@@ -413,8 +413,11 @@ void PreviewPane::onDebounceTimeout()
                         (!currentIndexedMetadata_ || !currentIndexedMetadata_->isDirectory) &&
                         isImageFile(localFileInfo, true);
                     if (!sourceIsImage) {
+                        const QString finalMeta = isImageUrl(url, currentIndexedMetadata_)
+                            ? metadataHtmlWithDimensionsUnknown(meta)
+                            : meta;
                         cachePreview(cacheKey, preview, false);
-                        setPreviewContent(preview, meta, false);
+                        setPreviewContent(preview, finalMeta, false);
                         return;
                     }
 
@@ -483,7 +486,10 @@ void PreviewPane::generateFallbackOrIcon(const QUrl& url, const QString& meta, q
     if ((currentIndexedMetadata_ && currentIndexedMetadata_->isDirectory) ||
         fileInfo.isDir() ||
         !fileInfo.isFile()) {
-        showThemeIcon(url, meta, generation);
+        const QString finalMeta = isImageUrl(url, currentIndexedMetadata_)
+            ? metadataHtmlWithDimensionsUnknown(meta)
+            : meta;
+        showThemeIcon(url, finalMeta, generation);
         return;
     }
 
