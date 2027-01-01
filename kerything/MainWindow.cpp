@@ -3984,10 +3984,23 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
                     continue;
                 }
 
-                const bool isDir = model_->isDirectoryRow(row);
-                QString mimeName;
-                if (isDir) {
-                    mimeName = QStringLiteral("inode/directory");
+                const FileModel::RowFileFlags flags = model_->rowFileFlags(row);
+                if (flags.isSymlink) {
+                    const QString localPath = url->toLocalFile();
+                    const QFileInfo fileInfo(localPath);
+                    if (fileInfo.isDir()) {
+                        kdeItems.append(KFileItem(*url, QStringLiteral("inode/directory"), S_IFDIR));
+                    } else if (mountedCount <= MaxContentProbeContextMenuItems && fileInfo.isFile()) {
+                        KFileItem item(*url);
+                        item.determineMimeType();
+                        kdeItems.append(item);
+                    } else {
+                        const QString mimeName =
+                            mimeDb.mimeTypeForFile(localPath, QMimeDatabase::MatchExtension).name();
+                        kdeItems.append(KFileItem(*url, mimeName, S_IFREG));
+                    }
+                } else if (flags.isDir) {
+                    kdeItems.append(KFileItem(*url, QStringLiteral("inode/directory"), S_IFDIR));
                 } else {
                     const QString localPath = url->toLocalFile();
                     QMimeType mime = mimeDb.mimeTypeForFile(localPath, QMimeDatabase::MatchExtension);
@@ -3997,9 +4010,8 @@ void MainWindow::contextMenuEvent(QContextMenuEvent *event)
                             mime = mimeDb.mimeTypeForFile(localPath, QMimeDatabase::MatchDefault);
                         }
                     }
-                    mimeName = mime.name();
+                    kdeItems.append(KFileItem(*url, mime.name(), S_IFREG));
                 }
-                kdeItems.append(KFileItem(*url, mimeName, isDir ? S_IFDIR : S_IFREG));
             }
         }
     }
@@ -4397,7 +4409,8 @@ void MainWindow::copyParentPaths()
 
         if (url) {
             const QString localPath = url->toLocalFile();
-            if (model_->isDirectoryRow(index.row())) {
+            const FileModel::RowFileFlags flags = model_->rowFileFlags(index.row());
+            if (flags.isDir || (flags.isSymlink && QFileInfo(localPath).isDir())) {
                 parentPaths.append(QDir::cleanPath(localPath));
             } else {
                 const QFileInfo fileInfo(localPath);

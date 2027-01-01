@@ -393,11 +393,6 @@ const QSet<QString>& ClientConnection::liveUpdateDeviceIds() const noexcept
     return liveUpdateDeviceIds_;
 }
 
-bool ClientConnection::isSubscribedToLiveUpdates(const QString& deviceId) const
-{
-    return !deviceId.isEmpty() && liveUpdateDeviceIds_.contains(deviceId);
-}
-
 void ClientConnection::sendReady()
 {
     QByteArray payload;

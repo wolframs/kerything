@@ -810,23 +810,20 @@ void Server::broadcastLiveUpdateBatch(
         return;
     }
 
-    QByteArray frame;
+    const QByteArray frame = Protocol::packMessage(
+        Protocol::MessageType::LiveUpdateBatch,
+        0,
+        Protocol::makeLiveUpdateBatchPayload(deviceId, mountPoint, events)
+    );
+    if (frame.isEmpty()) {
+        return;
+    }
+
     const auto clientsSnapshot = clients_;
     for (ClientConnection* client : clientsSnapshot) {
-        if (!client || !client->isSubscribedToLiveUpdates(deviceId)) {
-            continue;
+        if (client) {
+            client->sendRawFrame(frame);
         }
-        if (frame.isEmpty()) {
-            frame = Protocol::packMessage(
-                Protocol::MessageType::LiveUpdateBatch,
-                0,
-                Protocol::makeLiveUpdateBatchPayload(deviceId, mountPoint, events)
-            );
-            if (frame.isEmpty()) {
-                return;
-            }
-        }
-        client->sendRawFrame(frame);
     }
 }
 
@@ -865,23 +862,20 @@ void Server::broadcastLiveUpdateOperationBatch(
         return;
     }
 
-    QByteArray frame;
+    const QByteArray frame = Protocol::packMessage(
+        Protocol::MessageType::LiveUpdateOperationBatch,
+        0,
+        Protocol::makeLiveUpdateOperationBatchPayload(deviceId, mountPoint, operations)
+    );
+    if (frame.isEmpty()) {
+        return;
+    }
+
     const auto clientsSnapshot = clients_;
     for (ClientConnection* client : clientsSnapshot) {
-        if (!client || !client->isSubscribedToLiveUpdates(deviceId)) {
-            continue;
+        if (client) {
+            client->sendRawFrame(frame);
         }
-        if (frame.isEmpty()) {
-            frame = Protocol::packMessage(
-                Protocol::MessageType::LiveUpdateOperationBatch,
-                0,
-                Protocol::makeLiveUpdateOperationBatchPayload(deviceId, mountPoint, operations)
-            );
-            if (frame.isEmpty()) {
-                return;
-            }
-        }
-        client->sendRawFrame(frame);
     }
 }
 

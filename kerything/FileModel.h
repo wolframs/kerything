@@ -156,10 +156,15 @@ public:
      */
     [[nodiscard]] bool isMountedRow(int row) const;
 
+    struct RowFileFlags {
+        bool isDir = false;
+        bool isSymlink = false;
+    };
+
     /**
-     * @brief Returns true if the indexed record for this row is a directory.
+     * @brief Returns indexed directory and symlink flags for this row.
      */
-    [[nodiscard]] bool isDirectoryRow(int row) const;
+    [[nodiscard]] RowFileFlags rowFileFlags(int row) const;
 
     /**
      * @brief Counts how many of the given rows currently resolve to mounted local paths.

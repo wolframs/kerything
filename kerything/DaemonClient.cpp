@@ -158,7 +158,14 @@ void DaemonClient::onDisconnected()
         return;
     }
 
-    resetConnectionState();
+    drainRemainingBeforeDisconnect();
+    if (shuttingDown_) {
+        return;
+    }
+
+    if (connected_ || ready_) {
+        resetConnectionState();
+    }
     scheduleReconnect();
 }
 
@@ -247,7 +254,42 @@ void DaemonClient::drainIncomingData()
     }
 }
 
-void DaemonClient::onError(QLocalSocket::LocalSocketError)
+void DaemonClient::drainRemainingBeforeDisconnect()
+{
+    if (shuttingDown_ || !connected_) {
+        return;
+    }
+
+    drainTimer_.stop();
+
+    // Drain any bytes and complete frames already delivered before tearing down
+    // connection state, so a disconnect right after ScanCompleted cannot drop it.
+    Protocol::MessageFrame frame;
+    while (!shuttingDown_ && connected_) {
+        Protocol::FrameParseStatus status = Protocol::FrameParseStatus::Incomplete;
+        if (framer_.tryTake(frame, &status)) {
+            handleMessage(frame.header, frame.payload);
+            continue;
+        }
+
+        if (status != Protocol::FrameParseStatus::Incomplete) {
+            break;
+        }
+
+        if (socket_.bytesAvailable() <= 0) {
+            break;
+        }
+
+        const QByteArray remaining = socket_.readAll();
+        if (remaining.isEmpty()) {
+            break;
+        }
+
+        framer_.append(remaining);
+    }
+}
+
+void DaemonClient::onError(QLocalSocket::LocalSocketError error)
 {
     if (shuttingDown_) {
         return;
@@ -260,11 +302,20 @@ void DaemonClient::onError(QLocalSocket::LocalSocketError)
         return;
     }
 
+    if (error == QLocalSocket::PeerClosedError) {
+        drainRemainingBeforeDisconnect();
+        if (shuttingDown_) {
+            return;
+        }
+    }
+
     std::cerr << "Daemon socket error: "
               << socket_.errorString().toStdString()
               << "\n";
 
-    resetConnectionState();
+    if (connected_ || ready_) {
+        resetConnectionState();
+    }
     scheduleReconnect();
 }
 

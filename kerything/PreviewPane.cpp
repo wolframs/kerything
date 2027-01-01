@@ -1086,7 +1086,7 @@ QString PreviewPane::previewCacheKey(
     }
 
     const QString localPath = url.toLocalFile();
-    if (indexedMetadata) {
+    if (indexedMetadata && !indexedMetadata->isSymlink) {
         return QStringLiteral("%1|%2|%3|%4")
             .arg(
                 localPath,
@@ -1157,7 +1157,7 @@ QSize PreviewPane::imageDimensions(const QUrl& url)
     const QString localPath = url.toLocalFile();
     const QFileInfo fileInfo(localPath);
 
-    if (!fileInfo.isFile() || !isImageFile(fileInfo)) {
+    if (!fileInfo.isFile() || !isImageFile(fileInfo, true)) {
         return {};
     }
 

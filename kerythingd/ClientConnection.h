@@ -59,7 +59,6 @@ public:
     void sendError(quint32 requestId, const QString& errorText);
 
     [[nodiscard]] const QSet<QString>& liveUpdateDeviceIds() const noexcept;
-    [[nodiscard]] bool isSubscribedToLiveUpdates(const QString& deviceId) const;
 
 Q_SIGNALS:
     void disconnected(ClientConnection* connection);

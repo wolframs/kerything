@@ -1138,29 +1138,33 @@ bool FileModel::isMountedRow(const int row) const
     );
 }
 
-bool FileModel::isDirectoryRow(const int row) const
+FileModel::RowFileFlags FileModel::rowFileFlags(const int row) const
 {
     if (row < 0 || row >= static_cast<int>(searchResults_.size())) {
-        return false;
+        return {};
     }
 
     if (!controller_ || !controller_->indexController()) {
-        return false;
+        return {};
     }
 
     const auto handle = searchResults_[row];
 
     return controller_->indexController()->withDeviceIndexRead(
         handle.indexId,
-        [&](const IndexController::DeviceIndex* deviceIndex) -> bool {
+        [&](const IndexController::DeviceIndex* deviceIndex) -> RowFileFlags {
             if (!deviceIndex ||
                 !deviceIndex->isReady ||
                 static_cast<uint8_t>(deviceIndex->generation) != handle.generation ||
                 handle.recordIdx >= deviceIndex->fileRecords.size()) {
-                return false;
+                return {};
             }
 
-            return (deviceIndex->fileRecords[handle.recordIdx].flags & FileRecord_IsDir) != 0;
+            const uint8_t flags = deviceIndex->fileRecords[handle.recordIdx].flags;
+            return {
+                .isDir = (flags & FileRecord_IsDir) != 0,
+                .isSymlink = (flags & FileRecord_IsSymlink) != 0
+            };
         }
     );
 }

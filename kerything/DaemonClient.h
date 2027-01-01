@@ -92,6 +92,7 @@ private:
 
     bool enqueueFramedMessage(QByteArray frame);
     bool flushOutgoingQueue();
+    void drainRemainingBeforeDisconnect();
     void releaseScanScratchBuffers();
     void resetConnectionState();
     void setConnectedState(bool connected);
